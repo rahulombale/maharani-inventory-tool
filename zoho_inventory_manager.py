@@ -223,11 +223,11 @@ def _db_upsert_pref(phone: str, name: str, courier: str, order_id: str = ""):
         return
     # Write to Google Sheet (find existing row or append)
     try:
-        ws = _gs_worksheet()
-        try:
-            cell = ws.find(phone, in_column=1)
-            ws.update(f"A{cell.row}:E{cell.row}", [row_data])
-        except gspread.exceptions.CellNotFound:
+        ws    = _gs_worksheet()
+        cells = ws.findall(phone, in_column=1)
+        if cells:
+            ws.update(f"A{cells[0].row}:E{cells[0].row}", [row_data])
+        else:
             ws.append_row(row_data)
     except Exception as _gs_err:
         st.warning(f"⚠️ Courier pref saved to cache but Google Sheet write failed: {_gs_err}")
