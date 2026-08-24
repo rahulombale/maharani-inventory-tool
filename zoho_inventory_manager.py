@@ -229,8 +229,8 @@ def _db_upsert_pref(phone: str, name: str, courier: str, order_id: str = ""):
             ws.update(f"A{cell.row}:E{cell.row}", [row_data])
         except gspread.exceptions.CellNotFound:
             ws.append_row(row_data)
-    except Exception:
-        pass  # cache updated; sheet write fails silently to not block label flow
+    except Exception as _gs_err:
+        st.warning(f"⚠️ Courier pref saved to cache but Google Sheet write failed: {_gs_err}")
 
 
 def _db_all_prefs() -> list[dict]:
