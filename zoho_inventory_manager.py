@@ -29,7 +29,6 @@ import re
 import time
 import json
 import random
-import sqlite3
 import zipfile
 from datetime import datetime, date, timedelta
 from io import BytesIO
@@ -37,6 +36,8 @@ from io import BytesIO
 import base64
 import uuid
 import requests
+import gspread
+from google.oauth2.service_account import Credentials
 import pandas as pd
 import streamlit as st
 from reportlab.lib import colors
@@ -98,9 +99,7 @@ _LBL_POSITIONS = [
 
 LBL_TABLE_COLS = ["✓", "Date", "Order #", "Name", "Address", "City/State", "Pincode", "Phone", "Courier", "Amount"]
 
-# ── Customer Preferences DB ───────────────────────────────────────────────────
-DB_FILE = os.path.join(_HERE, "customer_prefs.db")
-
+# ── Customer Preferences — Google Sheets ─────────────────────────────────────
 COURIER_CODES   = ["", "DEL", "TRK", "MAR", "POS", "ANJ", "MAH"]
 COURIER_LABELS  = {
     "DEL": "Delivery",
@@ -110,6 +109,11 @@ COURIER_LABELS  = {
     "ANJ": "Anjani",
     "MAH": "Mahavir",
 }
+_GS_HEADERS = ["Phone", "Name", "Courier", "Last Order #", "Last Updated"]
+_GS_SCOPES  = [
+    "https://spreadsheets.google.com/feeds",
+    "https://www.googleapis.com/auth/drive",
+]
 
 
 def _normalize_phone(phone: str) -> str:
@@ -126,20 +130,69 @@ def _normalize_phone(phone: str) -> str:
     return digits if len(digits) == 10 else ""
 
 
-def _db_init():
-    """Ensure customer_prefs table exists (safe to call repeatedly)."""
-    con = sqlite3.connect(DB_FILE)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS customer_prefs (
-            phone        TEXT PRIMARY KEY,
-            name         TEXT,
-            courier      TEXT DEFAULT 'DEL',
-            last_order   TEXT,
-            last_updated TEXT
+def _gs_configured() -> bool:
+    """True if Google Sheets secrets are present and filled in."""
+    try:
+        return (
+            "gcp_service_account" in st.secrets
+            and "google_sheets" in st.secrets
+            and st.secrets["google_sheets"].get("sheet_id", "").strip()
+            not in ("", "YOUR_GOOGLE_SHEET_ID_HERE")
         )
-    """)
-    con.commit()
-    con.close()
+    except Exception:
+        return False
+
+
+@st.cache_resource
+def _gs_client():
+    """Cached gspread client — authenticates once per app session."""
+    creds = Credentials.from_service_account_info(
+        dict(st.secrets["gcp_service_account"]),
+        scopes=_GS_SCOPES,
+    )
+    return gspread.authorize(creds)
+
+
+def _gs_worksheet():
+    """Return the CustomerPrefs worksheet; writes headers if sheet is empty."""
+    gc  = _gs_client()
+    sid = st.secrets["google_sheets"]["sheet_id"]
+    ws  = gc.open_by_key(sid).sheet1
+    if not ws.row_values(1):
+        ws.append_row(_GS_HEADERS)
+    return ws
+
+
+def _cp_load_cache(force: bool = False) -> bool:
+    """
+    Load all rows from Google Sheet into st.session_state['cp_sheet_cache'].
+    Returns True on success, False if Sheets not configured.
+    Cache is reused across reruns unless force=True.
+    """
+    if not _gs_configured():
+        st.session_state["cp_sheet_cache"] = {}
+        return False
+    if not force and st.session_state.get("cp_sheet_cache") is not None:
+        return True
+    try:
+        ws      = _gs_worksheet()
+        records = ws.get_all_records(expected_headers=_GS_HEADERS)
+        cache   = {}
+        for r in records:
+            ph = _normalize_phone(str(r.get("Phone", "")))
+            if ph:
+                cache[ph] = {
+                    "phone":        ph,
+                    "name":         r.get("Name", "") or "",
+                    "courier":      r.get("Courier", "") or "",
+                    "last_order":   r.get("Last Order #", "") or "",
+                    "last_updated": r.get("Last Updated", "") or "",
+                }
+        st.session_state["cp_sheet_cache"] = cache
+        return True
+    except Exception:
+        st.session_state.setdefault("cp_sheet_cache", {})
+        return False
 
 
 def _db_get_pref(phone: str) -> dict | None:
@@ -147,71 +200,56 @@ def _db_get_pref(phone: str) -> dict | None:
     phone = _normalize_phone(phone)
     if not phone:
         return None
-    _db_init()
-    con = sqlite3.connect(DB_FILE)
-    row = con.execute(
-        "SELECT phone, name, courier, last_order, last_updated "
-        "FROM customer_prefs WHERE phone=?",
-        (phone,),
-    ).fetchone()
-    con.close()
-    if row:
-        return {
-            "phone":        row[0],
-            "name":         row[1] or "",
-            "courier":      row[2] or "",
-            "last_order":   row[3] or "",
-            "last_updated": row[4] or "",
-        }
-    return None
+    _cp_load_cache()
+    return st.session_state.get("cp_sheet_cache", {}).get(phone)
 
 
 def _db_upsert_pref(phone: str, name: str, courier: str, order_id: str = ""):
-    """Insert or update a customer's courier preference keyed by normalized phone."""
+    """Insert or update a customer's courier preference in Google Sheet + cache."""
     phone = _normalize_phone(phone)
     if not phone:
         return
     courier = (courier or "").upper().strip()
-    if courier not in COURIER_CODES:
-        courier = ""
-    _db_init()
-    con = sqlite3.connect(DB_FILE)
-    con.execute(
-        """
-        INSERT INTO customer_prefs (phone, name, courier, last_order, last_updated)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(phone) DO UPDATE SET
-            name         = excluded.name,
-            courier      = excluded.courier,
-            last_order   = excluded.last_order,
-            last_updated = excluded.last_updated
-        """,
-        (phone, (name or "").strip(), courier, order_id,
-         datetime.now().strftime("%Y-%m-%d %H:%M")),
-    )
-    con.commit()
-    con.close()
+    if courier not in COURIER_CODES or courier == "":
+        return
+    now      = datetime.now().strftime("%Y-%m-%d %H:%M")
+    row_data = [phone, (name or "").strip(), courier, order_id, now]
+    # Update in-memory cache immediately (no sheet round-trip needed for reads)
+    st.session_state.setdefault("cp_sheet_cache", {})[phone] = {
+        "phone": phone, "name": (name or "").strip(),
+        "courier": courier, "last_order": order_id, "last_updated": now,
+    }
+    if not _gs_configured():
+        return
+    # Write to Google Sheet (find existing row or append)
+    try:
+        ws = _gs_worksheet()
+        try:
+            cell = ws.find(phone, in_column=1)
+            ws.update(f"A{cell.row}:E{cell.row}", [row_data])
+        except gspread.exceptions.CellNotFound:
+            ws.append_row(row_data)
+    except Exception:
+        pass  # cache updated; sheet write fails silently to not block label flow
 
 
 def _db_all_prefs() -> list[dict]:
-    """Return all customer preference records."""
-    _db_init()
-    con = sqlite3.connect(DB_FILE)
-    rows = con.execute(
-        "SELECT phone, name, courier, last_order, last_updated "
-        "FROM customer_prefs ORDER BY last_updated DESC"
-    ).fetchall()
-    con.close()
-    return [
-        {
-            "Phone":        r[0],
-            "Name":         r[1] or "",
-            "Courier":      r[2] or "DEL",
-            "Last Order #": r[3] or "",
-            "Last Updated": r[4] or "",
-        }
-        for r in rows
-    ]
+    """Return all customer preference records from cache (loads if needed)."""
+    _cp_load_cache()
+    return sorted(
+        [
+            {
+                "Phone":        v["phone"],
+                "Name":         v["name"],
+                "Courier":      v["courier"],
+                "Last Order #": v["last_order"],
+                "Last Updated": v["last_updated"],
+            }
+            for v in st.session_state.get("cp_sheet_cache", {}).values()
+        ],
+        key=lambda r: r["Last Updated"],
+        reverse=True,
+    )
 
 
 RATE_DELAY     = 0.3   # seconds between API calls — HTTP round-trip (~0.3s) + this stays under 100/min
@@ -2618,6 +2656,21 @@ def tab_customer_prefs():
         "Edit any row below and click **Save Changes** to update manually. "
         "Phone number is the unique key — same across guest & registered orders."
     )
+
+    if not _gs_configured():
+        st.warning(
+            "⚠️ **Google Sheets not configured.** "
+            "Fill in `.streamlit/secrets.toml` with your service account credentials "
+            "and Sheet ID, then restart the app. "
+            "Until then, preferences are stored in memory only (lost on restart)."
+        )
+        return
+
+    rc1, rc2 = st.columns([1, 5])
+    with rc1:
+        if st.button("🔄 Refresh from Sheet", use_container_width=True):
+            _cp_load_cache(force=True)
+            st.success("Cache refreshed from Google Sheet.")
 
     all_prefs = _db_all_prefs()
 

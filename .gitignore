@@ -11,5 +11,3 @@ push_log_*.csv
 
 # Streamlit local secrets
 .streamlit/secrets.toml
-customer_prefs.db
-customer_prefs.db
