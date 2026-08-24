@@ -2095,9 +2095,9 @@ def _lbl_draw_label(c, x: float, y: float, row: dict, fs: int = 8):
     cy = y + _LBL_H - 8 * mm
     # ── Courier badge — top-right corner (blank if not yet set) ──────────────
     courier_code = (_lbl_s(row.get("Courier")) or "").upper()
-    _badge_fs    = fs + 3
-    c.setFont("Helvetica-Bold", _badge_fs)
-    _bw = bc_stringWidth(courier_code, "Helvetica-Bold", _badge_fs)
+    _badge_fs    = 8
+    c.setFont("Helvetica", _badge_fs)
+    _bw = bc_stringWidth(courier_code, "Helvetica", _badge_fs)
     c.drawString(x + _LBL_W - PAD - _bw, cy, courier_code)
     # ── To label ─────────────────────────────────────────────────────────────
     c.setFont("Helvetica-Bold", fs + 2)
