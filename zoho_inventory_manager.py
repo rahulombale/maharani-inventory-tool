@@ -29,6 +29,7 @@ import re
 import time
 import json
 import random
+import sqlite3
 import zipfile
 from datetime import datetime, date, timedelta
 from io import BytesIO
@@ -95,7 +96,123 @@ _LBL_POSITIONS = [
     (_LBL_MARGIN + _LBL_W, _LBL_MARGIN),
 ]
 
-LBL_TABLE_COLS = ["✓", "Date", "Order #", "Name", "Address", "City/State", "Pincode", "Phone", "Amount"]
+LBL_TABLE_COLS = ["✓", "Date", "Order #", "Name", "Address", "City/State", "Pincode", "Phone", "Courier", "Amount"]
+
+# ── Customer Preferences DB ───────────────────────────────────────────────────
+DB_FILE = os.path.join(_HERE, "customer_prefs.db")
+
+COURIER_CODES   = ["", "DEL", "TRK", "MAR", "POS", "ANJ", "MAH"]
+COURIER_LABELS  = {
+    "DEL": "Delivery",
+    "TRK": "Trackon",
+    "MAR": "Shree Maruti",
+    "POS": "Indian Post",
+    "ANJ": "Anjani",
+    "MAH": "Mahavir",
+}
+
+
+def _normalize_phone(phone: str) -> str:
+    """
+    Normalize Indian phone numbers to 10 digits.
+    Handles: +919876543210 / 919876543210 / 9876543210 / spaces / dashes.
+    Returns empty string if cannot extract 10 digits.
+    """
+    digits = re.sub(r"\D", "", (phone or "").strip())
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 13 and digits.startswith("091"):
+        digits = digits[3:]
+    return digits if len(digits) == 10 else ""
+
+
+def _db_init():
+    """Ensure customer_prefs table exists (safe to call repeatedly)."""
+    con = sqlite3.connect(DB_FILE)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS customer_prefs (
+            phone        TEXT PRIMARY KEY,
+            name         TEXT,
+            courier      TEXT DEFAULT 'DEL',
+            last_order   TEXT,
+            last_updated TEXT
+        )
+    """)
+    con.commit()
+    con.close()
+
+
+def _db_get_pref(phone: str) -> dict | None:
+    """Return stored pref dict for a normalized 10-digit phone, or None if unknown."""
+    phone = _normalize_phone(phone)
+    if not phone:
+        return None
+    _db_init()
+    con = sqlite3.connect(DB_FILE)
+    row = con.execute(
+        "SELECT phone, name, courier, last_order, last_updated "
+        "FROM customer_prefs WHERE phone=?",
+        (phone,),
+    ).fetchone()
+    con.close()
+    if row:
+        return {
+            "phone":        row[0],
+            "name":         row[1] or "",
+            "courier":      row[2] or "",
+            "last_order":   row[3] or "",
+            "last_updated": row[4] or "",
+        }
+    return None
+
+
+def _db_upsert_pref(phone: str, name: str, courier: str, order_id: str = ""):
+    """Insert or update a customer's courier preference keyed by normalized phone."""
+    phone = _normalize_phone(phone)
+    if not phone:
+        return
+    courier = (courier or "").upper().strip()
+    if courier not in COURIER_CODES:
+        courier = ""
+    _db_init()
+    con = sqlite3.connect(DB_FILE)
+    con.execute(
+        """
+        INSERT INTO customer_prefs (phone, name, courier, last_order, last_updated)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(phone) DO UPDATE SET
+            name         = excluded.name,
+            courier      = excluded.courier,
+            last_order   = excluded.last_order,
+            last_updated = excluded.last_updated
+        """,
+        (phone, (name or "").strip(), courier, order_id,
+         datetime.now().strftime("%Y-%m-%d %H:%M")),
+    )
+    con.commit()
+    con.close()
+
+
+def _db_all_prefs() -> list[dict]:
+    """Return all customer preference records."""
+    _db_init()
+    con = sqlite3.connect(DB_FILE)
+    rows = con.execute(
+        "SELECT phone, name, courier, last_order, last_updated "
+        "FROM customer_prefs ORDER BY last_updated DESC"
+    ).fetchall()
+    con.close()
+    return [
+        {
+            "Phone":        r[0],
+            "Name":         r[1] or "",
+            "Courier":      r[2] or "DEL",
+            "Last Order #": r[3] or "",
+            "Last Updated": r[4] or "",
+        }
+        for r in rows
+    ]
+
 
 RATE_DELAY     = 0.3   # seconds between API calls — HTTP round-trip (~0.3s) + this stays under 100/min
 CALL_WARN      = 70    # warn in sidebar above this many calls
@@ -1906,8 +2023,11 @@ def _lbl_order_to_row(o: dict) -> dict:
     cs    = ", ".join(filter(None, [_lbl_s(addr.get("city")), _lbl_s(addr.get("state"))]))
     phone = _lbl_s(addr.get("phone") or o.get("phone") or o.get("contact_phone"))
     name  = _lbl_s(addr.get("attention") or o.get("customer_name"))
+    # Look up stored courier preference by phone (empty if unknown)
+    pref    = _db_get_pref(phone)
+    courier = pref["courier"] if pref else ""
     return {
-        "✓":         True,
+        "✓":          True,
         "Date":       _lbl_s(o.get("_fetch_date") or o.get("date")),
         "Order #":    _lbl_s(o.get("salesorder_number")),
         "Name":       name,
@@ -1915,6 +2035,7 @@ def _lbl_order_to_row(o: dict) -> dict:
         "City/State": cs,
         "Pincode":    _lbl_s(addr.get("zip")),
         "Phone":      phone,
+        "Courier":    courier,
         "Amount":     f"₹{float(o.get('total') or 0):,.0f}",
     }
 
@@ -1934,6 +2055,13 @@ def _lbl_draw_label(c, x: float, y: float, row: dict, fs: int = 8):
     c.line(x, div_y, x + _LBL_W, div_y)
 
     cy = y + _LBL_H - 8 * mm
+    # ── Courier badge — top-right corner (blank if not yet set) ──────────────
+    courier_code = (_lbl_s(row.get("Courier")) or "").upper()
+    _badge_fs    = fs + 3
+    c.setFont("Helvetica-Bold", _badge_fs)
+    _bw = bc_stringWidth(courier_code, "Helvetica-Bold", _badge_fs)
+    c.drawString(x + _LBL_W - PAD - _bw, cy, courier_code)
+    # ── To label ─────────────────────────────────────────────────────────────
     c.setFont("Helvetica-Bold", fs + 2)
     c.drawString(x + PAD, cy, "To,")
     cy -= LS_TO + 1 * mm
@@ -1975,6 +2103,7 @@ def _lbl_generate_pdf(rows: list, fs: int = 8) -> bytes:
 
 
 def _lbl_preview_html(row: dict, fs: int = 8) -> str:
+    courier_code = (_lbl_s(row.get("Courier")) or "").upper()
     to_lines = "<br>".join(filter(None, [
         f"<strong>{_lbl_s(row.get('Name'))}</strong>",
         _lbl_s(row.get("Address")),
@@ -1991,8 +2120,11 @@ def _lbl_preview_html(row: dict, fs: int = 8) -> str:
   display:flex;flex-direction:column;border-radius:4px;
   overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.18);">
   <div style="flex:0 0 58%;padding:12px 14px 6px 14px;
-    border-bottom:1px solid #666;font-size:{px}px;line-height:1.6;overflow:hidden;">
+    border-bottom:1px solid #666;font-size:{px}px;line-height:1.6;overflow:hidden;
+    position:relative;">
     <span style="color:#555">To,</span><br>{to_lines}
+    <span style="position:absolute;top:10px;right:12px;font-size:{px+4}px;
+      font-weight:bold;color:#111;">{courier_code}</span>
   </div>
   <div style="flex:0 0 42%;padding:8px 14px 6px 50px;
     font-size:{px_from}px;line-height:1.5;color:#444;overflow:hidden;">
@@ -2000,7 +2132,7 @@ def _lbl_preview_html(row: dict, fs: int = 8) -> str:
   </div>
 </div>
 <p style="font-size:11px;color:#999;margin-top:5px;">
-  Order: {row.get('Order #', '—')} &nbsp;|&nbsp; Font: {fs}pt
+  Order: {row.get('Order #', '—')} &nbsp;|&nbsp; Font: {fs}pt &nbsp;|&nbsp; Courier: <strong>{courier_code}</strong>
 </p>"""
 
 
@@ -2149,7 +2281,7 @@ def tab_labels_shipping(auth_ok: bool, dry_run: bool):
                 ["All", "Confirmed", "Invoiced", "Draft", "Void"],
                 index=1, key="lbl_status",
             )
-            font_size = st.slider("Font size (pt)", 6, 14, 8, 1, key="lbl_fs")
+            font_size = st.slider("Font size (pt)", 6, 14, 13, 1, key="lbl_fs")
         with fc3:
             st.write(""); st.write("")
             if st.button("\U0001f504 Fetch from Zoho", type="primary",
@@ -2257,6 +2389,10 @@ def tab_labels_shipping(auth_ok: bool, dry_run: bool):
             "City/State": st.column_config.TextColumn("City / State",    width=160),
             "Pincode":    st.column_config.TextColumn("Pincode",         width=90),
             "Phone":      st.column_config.TextColumn("Phone",           width=140),
+            "Courier":    st.column_config.SelectboxColumn(
+                              "Courier", options=COURIER_CODES,
+                              default="DEL", width=90,
+                          ),
             "Amount":     st.column_config.TextColumn("Amount",          width=90),
         },
     )
@@ -2316,9 +2452,24 @@ def tab_labels_shipping(auth_ok: bool, dry_run: bool):
             if st.button("\U0001f4c4 Generate PDF", type="primary", use_container_width=True):
                 with st.spinner("Building PDF…"):
                     pdf_bytes = _lbl_generate_pdf(selected_rows, font_size)
+                # ── Auto-save courier preferences to local DB ─────────────────
+                _saved = 0
+                for _r in selected_rows:
+                    _ph = str(_r.get("Phone", "")).strip()
+                    _co = str(_r.get("Courier", "")).strip().upper()
+                    # Only save if a courier has actually been selected (not blank)
+                    if _ph and _co in COURIER_CODES and _co != "":
+                        _db_upsert_pref(
+                            phone=_ph,
+                            name=str(_r.get("Name", "")).strip(),
+                            courier=_co,
+                            order_id=str(_r.get("Order #", "")).strip(),
+                        )
+                        _saved += 1
                 st.success(
                     f"✅ PDF ready — {len(selected_rows)} labels, "
                     f"{n_pages} page(s), font {font_size}pt."
+                    + (f"  ·  💾 {_saved} courier pref(s) saved." if _saved else "")
                 )
                 st.download_button(
                     label=f"⬇️ Download shipping_labels_{file_sfx}.pdf",
@@ -2438,12 +2589,13 @@ def main():
             icon="🔬",
         )
 
-    t1, t2, t3, t4, t5, t6 = st.tabs([
+    t1, t2, t3, t4, t5, t6, t7 = st.tabs([
         "📦 Standard Items",
         "🏗️ Composite Packs",
         "📮 Labels & Shipping",
         "📋 Push Log",
         "🏷️ Barcode Generator",
+        "👤 Customer Prefs",
         "🖼️ WebP Converter",
     ])
 
@@ -2452,11 +2604,121 @@ def main():
     with t3: tab_labels_shipping(auth_ok=auth_ok, dry_run=dry_run)
     with t4: tab_push_log()
     with t5: tab_barcode_generator()
-    with t6: tab_webp_converter()
+    with t6: tab_customer_prefs()
+    with t7: tab_webp_converter()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 6 — WEBP CONVERTER
+# TAB 6 — CUSTOMER PREFERENCES
+# ══════════════════════════════════════════════════════════════════════════════
+def tab_customer_prefs():
+    st.subheader("👤 Customer Courier Preferences")
+    st.caption(
+        "Courier preference is saved automatically every time you generate a PDF. "
+        "Edit any row below and click **Save Changes** to update manually. "
+        "Phone number is the unique key — same across guest & registered orders."
+    )
+
+    all_prefs = _db_all_prefs()
+
+    # ── Stats ─────────────────────────────────────────────────────────────────
+    if all_prefs:
+        _stat_cols = st.columns(len(COURIER_LABELS) + 2)
+        _stat_cols[0].metric("Total Customers", len(all_prefs))
+        _no_pref = sum(1 for r in all_prefs if not r["Courier"])
+        _stat_cols[1].metric("No Preference", _no_pref)
+        for _ci, (code, label) in enumerate(COURIER_LABELS.items()):
+            cnt = sum(1 for r in all_prefs if r["Courier"] == code)
+            _stat_cols[_ci + 2].metric(f"{code} · {label}", cnt)
+        st.divider()
+
+    # ── Add new entry manually ────────────────────────────────────────────────
+    with st.expander("➕ Add / Update Customer Manually", expanded=False):
+        ac1, ac2, ac3 = st.columns([2, 2, 1])
+        with ac1:
+            new_phone = st.text_input("Phone Number", key="cp_new_phone",
+                                      placeholder="9876543210")
+            new_name  = st.text_input("Customer Name", key="cp_new_name")
+        with ac2:
+            new_courier = st.selectbox("Preferred Courier", COURIER_CODES,
+                                       key="cp_new_courier")
+            new_order   = st.text_input("Last Order # (optional)", key="cp_new_order")
+        with ac3:
+            st.write(""); st.write(""); st.write("")
+            if st.button("💾 Save", type="primary",
+                         use_container_width=True, key="cp_save_new"):
+                if new_phone.strip():
+                    _db_upsert_pref(new_phone.strip(), new_name.strip(),
+                                    new_courier, new_order.strip())
+                    st.success(f"Saved: {new_phone} → {new_courier}")
+                    st.rerun()
+                else:
+                    st.warning("Phone number is required.")
+
+    # ── Search ────────────────────────────────────────────────────────────────
+    search_q = st.text_input("🔍 Search by phone or name", key="cp_search",
+                             placeholder="Type to filter…")
+    if search_q.strip():
+        q = search_q.strip().lower()
+        all_prefs = [r for r in all_prefs
+                     if q in r["Phone"].lower() or q in r["Name"].lower()]
+        st.caption(f"{len(all_prefs)} match(es)")
+
+    if not all_prefs:
+        st.info(
+            "No customer preferences stored yet. "
+            "They are saved automatically when you generate a PDF label."
+        )
+        return
+
+    # ── Editable table ────────────────────────────────────────────────────────
+    edited_prefs = st.data_editor(
+        pd.DataFrame(all_prefs),
+        key="tbl_cp",
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "Phone":        st.column_config.TextColumn("Phone",       width=130),
+            "Name":         st.column_config.TextColumn("Name",        width=200),
+            "Courier":      st.column_config.SelectboxColumn(
+                                "Courier", options=COURIER_CODES,
+                                default="DEL", width=100,
+                            ),
+            "Last Order #": st.column_config.TextColumn("Last Order #", width=130),
+            "Last Updated": st.column_config.TextColumn("Last Updated", width=140,
+                                                         disabled=True),
+        },
+    )
+
+    sc1, sc2 = st.columns([1, 5])
+    with sc1:
+        if st.button("💾 Save Changes", type="primary",
+                     use_container_width=True, key="cp_save_all"):
+            updated = 0
+            for _, row in edited_prefs.iterrows():
+                ph = str(row.get("Phone", "")).strip()
+                if ph:
+                    _db_upsert_pref(
+                        phone=ph,
+                        name=str(row.get("Name", "")).strip(),
+                        courier=str(row.get("Courier", "DEL")).strip(),
+                        order_id=str(row.get("Last Order #", "")).strip(),
+                    )
+                    updated += 1
+            st.success(f"✅ {updated} record(s) saved.")
+            st.rerun()
+    with sc2:
+        st.download_button(
+            "📥 Export CSV",
+            pd.DataFrame(all_prefs).to_csv(index=False).encode("utf-8"),
+            "customer_prefs.csv", "text/csv",
+            use_container_width=False,
+            key="cp_export",
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 7 — WEBP CONVERTER
 # ══════════════════════════════════════════════════════════════════════════════
 
 def tab_webp_converter():
