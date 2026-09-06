@@ -100,15 +100,7 @@ _LBL_POSITIONS = [
 LBL_TABLE_COLS = ["✓", "Date", "Order #", "Name", "Address", "City/State", "Pincode", "Phone", "Courier", "Amount"]
 
 # ── Customer Preferences — Google Sheets ─────────────────────────────────────
-COURIER_CODES   = ["", "DEL", "TRK", "MAR", "POS", "ANJ", "MAH"]
-COURIER_LABELS  = {
-    "DEL": "Delivery",
-    "TRK": "Trackon",
-    "MAR": "Shree Maruti",
-    "POS": "Indian Post",
-    "ANJ": "Anjani",
-    "MAH": "Mahavir",
-}
+COURIER_CODES   = ["", "DEL", "TRK", "MAR", "POS", "ANJ", "MAH", "PRO", "DTC"]
 _GS_HEADERS = ["Phone", "Name", "Courier", "Last Order #", "Last Updated"]
 _GS_SCOPES  = [
     "https://spreadsheets.google.com/feeds",
@@ -154,13 +146,29 @@ def _gs_client():
 
 
 def _gs_worksheet():
-    """Return the CustomerPrefs worksheet; writes headers if sheet is empty."""
+    """Return the CustomerPrefs worksheet; cached in session state to avoid repeated reads."""
+    if st.session_state.get("_cp_ws_obj") is not None:
+        return st.session_state["_cp_ws_obj"]
     gc  = _gs_client()
     sid = st.secrets["google_sheets"]["sheet_id"]
     ws  = gc.open_by_key(sid).sheet1
     if not ws.row_values(1):
         ws.append_row(_GS_HEADERS)
+    st.session_state["_cp_ws_obj"] = ws
     return ws
+
+
+def _gs_with_retry(fn, retries: int = 3, backoff: int = 20):
+    """Call fn(); retry up to `retries` times on 429 quota errors with backoff."""
+    import gspread.exceptions as _gse
+    for attempt in range(retries):
+        try:
+            return fn()
+        except _gse.APIError as _e:
+            if "429" in str(_e) and attempt < retries - 1:
+                time.sleep(backoff * (attempt + 1))
+            else:
+                raise
 
 
 def _cp_load_cache(force: bool = False) -> bool:
@@ -221,16 +229,69 @@ def _db_upsert_pref(phone: str, name: str, courier: str, order_id: str = ""):
     }
     if not _gs_configured():
         return
-    # Write to Google Sheet (find existing row or append)
+    # Write to Google Sheet (find existing row or append) — retry on 429
     try:
         ws    = _gs_worksheet()
-        cells = ws.findall(phone, in_column=1)
+        cells = _gs_with_retry(lambda: ws.findall(phone, in_column=1))
         if cells:
             ws.update(f"A{cells[0].row}:E{cells[0].row}", [row_data])
         else:
             ws.append_row(row_data)
     except Exception as _gs_err:
         st.warning(f"⚠️ Courier pref saved to cache but Google Sheet write failed: {_gs_err}")
+
+
+def _db_upsert_prefs_batch(records: list[dict]) -> int:
+    """
+    Upsert multiple courier prefs in one GSheets round-trip (batch).
+    records: list of {"phone", "name", "courier", "order_id"}
+    Returns count of valid records saved.
+    """
+    now   = datetime.now().strftime("%Y-%m-%d %H:%M")
+    cache = st.session_state.setdefault("cp_sheet_cache", {})
+    valid = []
+    for rec in records:
+        phone   = _normalize_phone(rec.get("phone", ""))
+        courier = (rec.get("courier", "") or "").upper().strip()
+        if not phone or courier not in COURIER_CODES or courier == "":
+            continue
+        row_data = [phone, (rec.get("name", "") or "").strip(),
+                    courier, rec.get("order_id", ""), now]
+        cache[phone] = {
+            "phone": phone, "name": row_data[1], "courier": courier,
+            "last_order": rec.get("order_id", ""), "last_updated": now,
+        }
+        valid.append((phone, row_data))
+
+    if not valid or not _gs_configured():
+        return len(valid)
+
+    try:
+        ws = _gs_worksheet()
+        # Single read: fetch all existing phones in column A
+        existing = _gs_with_retry(lambda: ws.col_values(1))
+        phone_to_row = {
+            _normalize_phone(str(p)): i + 1
+            for i, p in enumerate(existing)
+            if _normalize_phone(str(p))
+        }
+        updates, appends = [], []
+        for phone, row_data in valid:
+            if phone in phone_to_row:
+                updates.append({
+                    "range":  f"A{phone_to_row[phone]}:E{phone_to_row[phone]}",
+                    "values": [row_data],
+                })
+            else:
+                appends.append(row_data)
+        if updates:
+            _gs_with_retry(lambda: ws.batch_update(updates))
+        for rd in appends:
+            _gs_with_retry(lambda r=rd: ws.append_row(r))
+    except Exception as _gs_err:
+        st.warning(f"⚠️ Courier prefs saved to cache but Google Sheet write failed: {_gs_err}")
+
+    return len(valid)
 
 
 def _db_all_prefs() -> list[dict]:
@@ -296,6 +357,16 @@ _defaults: dict = {
     "czf_results":     [],    # cached search results
     "czf_query":       "",    # last search query shown
     "czf_selected":    [],    # list of selected base item dicts (multi-select)
+    # ── Restock Intelligence (ri_ prefix) ──
+    "ri_cache":        None,  # {items, fetched_at}
+    "ri_lead_time":    2,     # supplier lead time in days
+    "ri_safety_days":  3,     # safety buffer in days
+    "ri_csv_sales":    None,  # {item_key: qty} from uploaded Sales by Item CSV
+    "ri_csv_days":     30,    # how many days the CSV covers
+    "ri_min_buffer":        20,    # minimum stock to always hold (protects against single bulk orders)
+    "ri_vendors_cache":     None,  # {vendor_name: {"lead_time": int, "contact": str}} — GSheets backed
+    "ri_item_vendor_cache": None,  # {item_id: vendor_name} — populated from Zoho Items export CSV
+    "ri_po_hidden":         {},    # {item_id: reason} — items hidden from PO Draft (session only)
 }
 for _k, _v in _defaults.items():
     if _k not in st.session_state:
@@ -2092,9 +2163,22 @@ def _lbl_draw_label(c, x: float, y: float, row: dict, fs: int = 8):
     c.setLineWidth(0.5)
     c.line(x, div_y, x + _LBL_W, div_y)
 
-    cy = y + _LBL_H - 8 * mm
-    # ── Courier badge — top-right corner (blank if not yet set) ──────────────
+    # ── Courier name — centered on the dividing line ──────────────────────────
     courier_code = (_lbl_s(row.get("Courier")) or "").upper()
+    if courier_code:
+        _cn_fs = 9
+        c.setFont("Helvetica-Bold", _cn_fs)
+        _cn_w = bc_stringWidth(courier_code, "Helvetica-Bold", _cn_fs)
+        _cn_x = x + (_LBL_W - _cn_w) / 2
+        _cn_y = div_y - 3.5 * mm
+        # white background pill so text sits cleanly on the line
+        c.setFillColor(colors.white)
+        c.rect(_cn_x - 2 * mm, _cn_y - 1 * mm, _cn_w + 4 * mm, _cn_fs * 0.45 * mm + 3 * mm, fill=1, stroke=0)
+        c.setFillColor(colors.black)
+        c.drawString(_cn_x, _cn_y, courier_code)
+
+    cy = y + _LBL_H - 8 * mm
+    # ── Courier code — top-right corner (small badge) ────────────────────────
     _badge_fs    = 8
     c.setFont("Helvetica", _badge_fs)
     _bw = bc_stringWidth(courier_code, "Helvetica", _badge_fs)
@@ -2490,20 +2574,19 @@ def tab_labels_shipping(auth_ok: bool, dry_run: bool):
             if st.button("\U0001f4c4 Generate PDF", type="primary", use_container_width=True):
                 with st.spinner("Building PDF…"):
                     pdf_bytes = _lbl_generate_pdf(selected_rows, font_size)
-                # ── Auto-save courier preferences to local DB ─────────────────
-                _saved = 0
-                for _r in selected_rows:
-                    _ph = str(_r.get("Phone", "")).strip()
-                    _co = str(_r.get("Courier", "")).strip().upper()
-                    # Only save if a courier has actually been selected (not blank)
-                    if _ph and _co in COURIER_CODES and _co != "":
-                        _db_upsert_pref(
-                            phone=_ph,
-                            name=str(_r.get("Name", "")).strip(),
-                            courier=_co,
-                            order_id=str(_r.get("Order #", "")).strip(),
-                        )
-                        _saved += 1
+                # ── Auto-save courier preferences — single batch GSheet write ──
+                _batch_records = [
+                    {
+                        "phone":    str(_r.get("Phone", "")).strip(),
+                        "name":     str(_r.get("Name", "")).strip(),
+                        "courier":  str(_r.get("Courier", "")).strip().upper(),
+                        "order_id": str(_r.get("Order #", "")).strip(),
+                    }
+                    for _r in selected_rows
+                    if str(_r.get("Courier", "")).strip().upper() in COURIER_CODES
+                    and str(_r.get("Courier", "")).strip() != ""
+                ]
+                _saved = _db_upsert_prefs_batch(_batch_records)
                 st.success(
                     f"✅ PDF ready — {len(selected_rows)} labels, "
                     f"{n_pages} page(s), font {font_size}pt."
@@ -2627,13 +2710,14 @@ def main():
             icon="🔬",
         )
 
-    t1, t2, t3, t4, t5, t6, t7 = st.tabs([
+    t1, t2, t3, t4, t5, t6, t7, t8 = st.tabs([
         "📦 Standard Items",
         "🏗️ Composite Packs",
         "📮 Labels & Shipping",
         "📋 Push Log",
         "🏷️ Barcode Generator",
         "👤 Customer Prefs",
+        "📊 Restock Intel",
         "🖼️ WebP Converter",
     ])
 
@@ -2643,7 +2727,8 @@ def main():
     with t4: tab_push_log()
     with t5: tab_barcode_generator()
     with t6: tab_customer_prefs()
-    with t7: tab_webp_converter()
+    with t7: tab_restock_intelligence(auth_ok=auth_ok, dry_run=dry_run)
+    with t8: tab_webp_converter()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2676,13 +2761,14 @@ def tab_customer_prefs():
 
     # ── Stats ─────────────────────────────────────────────────────────────────
     if all_prefs:
-        _stat_cols = st.columns(len(COURIER_LABELS) + 2)
+        _active_codes = [c for c in COURIER_CODES if c]
+        _stat_cols = st.columns(len(_active_codes) + 2)
         _stat_cols[0].metric("Total Customers", len(all_prefs))
         _no_pref = sum(1 for r in all_prefs if not r["Courier"])
         _stat_cols[1].metric("No Preference", _no_pref)
-        for _ci, (code, label) in enumerate(COURIER_LABELS.items()):
+        for _ci, code in enumerate(_active_codes):
             cnt = sum(1 for r in all_prefs if r["Courier"] == code)
-            _stat_cols[_ci + 2].metric(f"{code} · {label}", cnt)
+            _stat_cols[_ci + 2].metric(code, cnt)
         st.divider()
 
     # ── Add new entry manually ────────────────────────────────────────────────
@@ -2771,7 +2857,982 @@ def tab_customer_prefs():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 7 — WEBP CONVERTER
+# TAB 7 — RESTOCK INTELLIGENCE
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _ri_fetch_items(token: str) -> list:
+    """
+    GET /items  +  GET /itemgroups  —  all active items including variants.
+
+    Zoho Inventory's /items endpoint (even with filter_by=Status.All) does NOT
+    return items that belong to an Item Group (e.g. Fancy Swan PAIR-Red/Green).
+    Those exist only under /itemgroups → each group's "items" array.
+    We fetch both endpoints, normalise the variant shape, and merge by item_id.
+    """
+    excluded = {"inactive", "discontinued"}
+
+    # ── Phase 1: standalone items (/items?filter_by=Status.All) ──────────────
+    results: list = []
+    page = 1
+    while True:
+        _call_guard()
+        resp = requests.get(
+            f"{API_BASE}/items",
+            params={
+                "organization_id": ORG_ID,
+                "filter_by": "Status.All",
+                "per_page": 200,
+                "page": page,
+            },
+            headers=_hdrs(token), timeout=20,
+        )
+        _tick()
+        data = resp.json()
+        _raise_if_auth_error(data, f"GET /items (Status.All page {page})")
+        batch = data.get("items", [])
+        results.extend(batch)
+        if not data.get("has_more_page", False) or len(batch) < 200:
+            break
+        page += 1
+
+    results = [i for i in results if str(i.get("status", "active")).lower() not in excluded]
+    seen_ids: set = {str(i.get("item_id", "")) for i in results}
+    # Build index for fast lookup so we can back-tag standalone items with _group_id
+    iid_to_result: dict = {str(i.get("item_id", "")): i for i in results}
+
+    # ── Phase 2: item-group list (/itemgroups) ────────────────────────────────
+    grp_page = 1
+    variants_added = 0
+
+    while True:
+        _call_guard()
+        resp = requests.get(
+            f"{API_BASE}/itemgroups",
+            params={
+                "organization_id": ORG_ID,
+                "per_page": 200,
+                "page": grp_page,
+            },
+            headers=_hdrs(token), timeout=20,
+        )
+        _tick()
+        gdata = resp.json()
+        _raise_if_auth_error(gdata, f"GET /itemgroups page {grp_page}")
+        groups = gdata.get("itemgroups", [])
+        for grp in groups:
+            if str(grp.get("status", "active")).lower() in excluded:
+                continue
+            grp_name = grp.get("group_name", "")
+            group_id = str(grp.get("group_id", ""))
+            raw_items = grp.get("items", [])
+            if isinstance(raw_items, dict):
+                raw_items = [raw_items]
+            for variant in raw_items:
+                if str(variant.get("status", "active")).lower() in excluded:
+                    continue
+                vid = str(variant.get("item_id", ""))
+                if not vid:
+                    continue
+                if vid in seen_ids:
+                    # Already fetched as standalone — back-tag it with group_id
+                    # so the vendor propagation map in _ri_compute can use it
+                    existing = iid_to_result.get(vid)
+                    if existing is not None:
+                        existing["_group_id"] = group_id
+                    continue
+                seen_ids.add(vid)
+                variant = dict(variant)
+                if not variant.get("name"):
+                    variant["name"] = grp_name
+                variant["_group_id"] = group_id
+                results.append(variant)
+                iid_to_result[vid] = variant
+                variants_added += 1
+        if not gdata.get("has_more_page", False) or len(groups) < 200:
+            break
+        grp_page += 1
+
+    return results
+
+
+def _ri_parse_items_export(uploaded_file) -> "dict[str, str]":
+    """
+    Parse Zoho Inventory Items export CSV.
+    Returns {item_id: vendor_name} for every row that has a Preferred Vendor set.
+    Also indexes by SKU so callers can fall back when item_id doesn't match.
+    Returned dict keys are BOTH item_id strings AND sku strings.
+    """
+    df = pd.read_csv(uploaded_file, dtype=str)
+    df.columns = [c.strip() for c in df.columns]
+
+    id_col     = next((c for c in df.columns if c.lower() == "item id"), None)
+    sku_col    = next((c for c in df.columns if c.lower() == "sku"), None)
+    vendor_col = next((c for c in df.columns if "preferred vendor" in c.lower()), None)
+    name_col   = next((c for c in df.columns if c.lower() == "item name"), None)
+
+    if not vendor_col:
+        raise ValueError(
+            f"'Preferred Vendor' column not found. Columns: {list(df.columns)}"
+        )
+
+    result: dict = {}
+    for _, row in df.iterrows():
+        vname = str(row.get(vendor_col, "") or "").strip()
+        if not vname or vname.lower() in {"nan", "none", ""}:
+            continue
+        iid = str(row.get(id_col, "") or "").strip().split(".")[0] if id_col else ""
+        sku = str(row.get(sku_col, "") or "").strip().split(".")[0] if sku_col else ""
+        if iid and iid != "nan":
+            result[iid] = vname
+        if sku and sku != "nan":
+            result[sku] = vname
+    return result
+
+
+def _ri_fetch_zoho_vendors(token: str) -> list:
+    """GET /contacts?contact_type=vendor — returns list of vendor dicts with name & phone."""
+    _call_guard()
+    resp = requests.get(
+        f"{API_BASE}/contacts",
+        params={"organization_id": ORG_ID, "contact_type": "vendor", "per_page": 200},
+        headers=_hdrs(token), timeout=20,
+    )
+    _tick()
+    data = resp.json()
+    _raise_if_auth_error(data, "GET /contacts (vendors)")
+    raw = data.get("contacts", [])
+    return [
+        {
+            "name":    c.get("contact_name", "").strip(),
+            "phone":   (c.get("mobile") or c.get("phone") or "").strip(),
+            "email":   c.get("email", "").strip(),
+        }
+        for c in raw
+        if c.get("contact_name", "").strip()
+    ]
+
+
+def _ri_parse_sales_csv(uploaded_file) -> "dict[str, float]":
+    """
+    Parse Zoho Inventory / Zoho Commerce 'Sales by Item' CSV export.
+
+    Zoho CSV columns: item_id, item_name, unit, is_combo_product,
+                      group_name, quantity_sold, amount, average_price, sku
+
+    Zoho Commerce exports use the Commerce item-group variant IDs which differ
+    from Zoho Inventory base-item IDs for the same physical item.  To handle
+    this we key the result dict by BOTH item_id AND sku so that _ri_compute
+    can always find a match via whichever key is consistent with the /items API.
+    Returns {item_id_or_sku: qty_sold}.
+    """
+    df = pd.read_csv(uploaded_file)
+    df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
+
+    # ── Zoho standard export: has item_id + quantity_sold ────────────────────
+    if "item_id" in df.columns and "quantity_sold" in df.columns:
+        result: dict = {}
+        for _, row in df.iterrows():
+            iid = str(row["item_id"]).strip().split(".")[0]  # strip float .0
+            sku = str(row.get("sku", "") or "").strip().split(".")[0]
+            try:
+                qty = float(str(row["quantity_sold"]).replace(",", "") or 0)
+            except Exception:
+                qty = 0.0
+            if iid and iid != "nan":
+                result[iid] = result.get(iid, 0) + qty
+            # Also key by SKU — fallback for Commerce vs Inventory ID mismatch
+            if sku and sku != "nan":
+                result[sku] = result.get(sku, 0) + qty
+        return result
+
+    # ── Fallback: generic qty + name/sku CSV ─────────────────────────────────
+    qty_col  = next((c for c in df.columns if "qty" in c or "quantity" in c), None)
+    name_col = next((c for c in df.columns if "name" in c), None)
+    sku_col  = next((c for c in df.columns if "sku" in c), None)
+    if not qty_col or not (name_col or sku_col):
+        raise ValueError(
+            f"Could not find Item Name / Quantity columns. Got: {list(df.columns)}"
+        )
+    result = {}
+    for _, row in df.iterrows():
+        key = str(row.get(sku_col) or row.get(name_col) or "").strip().lower()
+        if not key or key == "nan":
+            continue
+        try:
+            qty = float(str(row[qty_col]).replace(",", "") or 0)
+        except Exception:
+            qty = 0.0
+        result[key] = result.get(key, 0) + qty
+    return result
+
+
+def _ri_compute(
+    items: list,
+    lead_time: int,
+    safety_days: int,
+    csv_sales: "dict[str, float] | None" = None,
+    csv_days: int = 30,
+    min_buffer: int = 20,
+    item_vendor_map: "dict[str, str] | None" = None,
+    vendor_lead_times: "dict[str, int] | None" = None,
+) -> pd.DataFrame:
+    """
+    Compute stock health per item.
+
+    Mode A — committed_stock (default, 1 API call, always works):
+      Priority = committed / max(stock, 1).  Status based on shortfall vs reorder level.
+
+    Mode B — CSV velocity overlay (when user uploads Zoho Sales by Item export):
+      Velocity = csv_qty / csv_days.  Days Left, Trend, Sugg.Reorder added.
+      csv_sales keys are SKU.lower() or item_name.lower().
+
+    min_buffer: floor for Sugg.Reorder — protects against a single bulk B2B order
+      wiping out stock before the velocity-based formula would trigger a reorder.
+      Sugg.Reorder = max(velocity_formula_result, min_buffer).
+    """
+    has_csv = bool(csv_sales)
+
+    # ── Build group→vendor propagation map ───────────────────────────────────
+    # Zoho India API returns NO vendor info in /itemgroups.  Instead, siblings in
+    # the same item group (tagged with _group_id) share a vendor.  If any variant
+    # already has a vendor (from GSheets), propagate it to all siblings in the group.
+    group_vendor_map: dict = {}   # _group_id → vendor_name
+    for item in items:
+        gid  = item.get("_group_id", "")
+        iid  = str(item.get("item_id", ""))
+        vname = (item.get("vendor_name") or "").strip()
+        if not vname:
+            vname = (item_vendor_map or {}).get(iid, "")
+        if gid and vname and gid not in group_vendor_map:
+            group_vendor_map[gid] = vname
+
+    rows = []
+    for item in items:
+        iid       = str(item.get("item_id", ""))
+        name      = item.get("name", "")
+        sku       = item.get("sku", "") or ""
+        stock     = float(item.get("available_stock") or item.get("actual_available_stock") or 0)
+        committed = float(item.get("committed_stock") or 0)
+        reorder   = float(item.get("reorder_level") or 0)
+        shortfall = max(0.0, committed - stock)
+
+        # ── Per-item vendor: GSheets → group sibling propagation ─────────────
+        vendor = (item.get("vendor_name") or "").strip()
+        if not vendor:
+            vendor = (item_vendor_map or {}).get(iid, "")
+        if not vendor:
+            gid = item.get("_group_id", "")
+            vendor = group_vendor_map.get(gid, "")
+        item_lead = (vendor_lead_times or {}).get(vendor, lead_time) if vendor else lead_time
+
+        vel = 0.0
+        days_stock: "float | str" = "—"
+        sugg_reorder = max(int(reorder), min_buffer)  # floor even without velocity data
+        if has_csv and csv_sales is not None:
+            # 1) Match by Zoho Inventory item_id (exact)
+            qty_csv = csv_sales.get(iid, 0.0)
+            # 2) Match by SKU — handles Zoho Commerce vs Inventory ID mismatch
+            #    (Commerce export uses group-variant IDs; Inventory uses base-item IDs)
+            if qty_csv == 0.0 and sku:
+                qty_csv = csv_sales.get(sku, 0.0)
+            # 3) Fallback: name (for non-Zoho CSVs)
+            if qty_csv == 0.0:
+                qty_csv = csv_sales.get(name.lower(), 0.0)
+            vel = round(qty_csv / max(csv_days, 1), 2)
+            days_stock = round(stock / vel, 1) if vel > 0 else "—"
+            vel_based    = round(vel * (item_lead + safety_days)) if vel > 0 else 0
+            sugg_reorder = max(vel_based, min_buffer) if vel_based > 0 else max(int(reorder), min_buffer)
+
+        # ── Status ────────────────────────────────────────────────────────────
+        if has_csv and vel > 0:
+            # Mode B: velocity-based
+            ds = days_stock if isinstance(days_stock, float) else 999
+            thresh = lead_time + safety_days
+            if ds <= thresh:
+                status = "🔴 Critical"
+            elif ds <= 14:
+                status = "🟡 Watch"
+            else:
+                status = "🟢 Safe"
+        else:
+            # Mode A: committed_stock-based
+            if stock <= 0 and committed == 0 and reorder > 0:
+                status = "🔴 Critical"      # zero/negative stock with a reorder level set
+            elif stock == 0 and committed == 0:
+                status = "⚫ Inactive"       # truly dormant — no stock, no orders, no reorder level
+            elif committed > stock:
+                status = "🔴 Critical"      # can't fulfil current open orders
+            elif reorder > 0 and stock < reorder:
+                status = "🟡 Watch"          # below configured reorder level
+            else:
+                status = "🟢 Safe"
+
+        # ── Priority score ────────────────────────────────────────────────────
+        if has_csv and vel > 0:
+            ds = days_stock if isinstance(days_stock, float) else 999
+            priority = round(100 / max(ds, 0.1), 1) if ds < 999 else 0.0
+        else:
+            priority = round((committed / max(stock, 1)) * 100, 1) if committed > 0 else 0.0
+
+        row: dict = {
+            "Status":       status,
+            "Item Name":    name,
+            "SKU":          sku,
+            "Vendor":       vendor,
+            "Stock":        int(stock),
+            "Pending Ord.": int(committed),
+            "Shortfall":    int(shortfall) if shortfall > 0 else "",
+            "Reorder Pt":   int(reorder),
+            "Sugg.Reorder": sugg_reorder,
+            "Priority":     priority,
+            "_item_id":     iid,
+        }
+        if has_csv:
+            row["Vel/Day"]   = vel
+            row["Days Left"] = days_stock
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values("Priority", ascending=False).reset_index(drop=True)
+    return df
+
+
+def _ri_update_reorder_points(df: pd.DataFrame, dry_run: bool):
+    """PUT /items/{id} for each row — N API calls (one per item)."""
+    token = get_token()
+    prog  = st.progress(0, "Updating reorder points in Zoho…")
+    ok = err = 0
+    rows = df.to_dict("records")
+    for i, row in enumerate(rows):
+        iid  = str(row.get("_item_id", "")).strip()
+        name = str(row.get("Item Name", ""))
+        sugg = int(row.get("Sugg.Reorder", 0))
+        if not iid:
+            continue
+        if dry_run:
+            _log(name, "UPDATE", "🔬 Dry Run", iid, f"Reorder level → {sugg}")
+            ok += 1
+        else:
+            try:
+                _call_guard()
+                resp = requests.put(
+                    f"{API_BASE}/items/{iid}",
+                    json={"organization_id": ORG_ID, "reorder_level": sugg},
+                    headers=_hdrs(token), timeout=15,
+                )
+                _tick()
+                data = resp.json()
+                if data.get("code") == 0:
+                    _log(name, "UPDATE", "✅ Updated", iid, f"Reorder level → {sugg}")
+                    ok += 1
+                else:
+                    _log(name, "UPDATE", "❌ Error", iid, str(data.get("message", data)))
+                    err += 1
+            except Exception as _e:
+                _log(name, "UPDATE", "❌ Error", iid, str(_e))
+                err += 1
+        prog.progress((i + 1) / max(len(rows), 1))
+    prog.empty()
+    if ok:
+        st.success(f"✅ {ok} reorder point(s) updated in Zoho.")
+    if err:
+        st.error(f"❌ {err} failed — check Push Log tab.")
+    st.session_state["ri_cache"] = None   # force refresh next time
+    st.rerun()
+
+
+# ── Vendor management helpers ──────────────────────────────────────────────────
+_RI_VENDORS_HEADERS = ["Vendor Name", "Lead Time (Days)", "Contact"]
+
+
+def _ri_vendors_ws():
+    gc = _gs_client()
+    sh = gc.open_by_key(st.secrets["google_sheets"]["sheet_id"])
+    try:
+        ws = sh.worksheet("ri_vendors")
+    except Exception:
+        ws = sh.add_worksheet("ri_vendors", rows=100, cols=3)
+    if not ws.row_values(1):
+        ws.append_row(_RI_VENDORS_HEADERS)
+    return ws
+
+
+def _ri_load_vendors(force: bool = False) -> None:
+    if not force and st.session_state.get("ri_vendors_cache") is not None:
+        return
+    if not _gs_configured():
+        st.session_state["ri_vendors_cache"] = {}
+        return
+    try:
+        rows = _ri_vendors_ws().get_all_records()
+        cache = {}
+        for r in rows:
+            name = str(r.get("Vendor Name", "")).strip()
+            if name:
+                cache[name] = {
+                    "lead_time": int(r.get("Lead Time (Days)", 2) or 2),
+                    "contact":   str(r.get("Contact", "") or ""),
+                }
+        st.session_state["ri_vendors_cache"] = cache
+    except Exception:
+        st.session_state["ri_vendors_cache"] = {}
+
+
+def _ri_save_vendor(name: str, lead_time: int, contact: str) -> None:
+    ws    = _ri_vendors_ws()
+    cache = dict(st.session_state.get("ri_vendors_cache") or {})
+    row   = [name, lead_time, contact]
+    cells = ws.findall(name, in_column=1)
+    if cells:
+        ws.update(f"A{cells[0].row}:C{cells[0].row}", [row])
+    else:
+        ws.append_row(row)
+    cache[name] = {"lead_time": lead_time, "contact": contact}
+    st.session_state["ri_vendors_cache"] = cache
+
+
+def _ri_save_vendors_batch(vendors: "list[dict]") -> None:
+    """
+    Upsert multiple vendors in ONE sheet open + ONE read.
+    vendors: list of {"name": str, "lead_time": int, "contact": str}
+    """
+    ws        = _ri_vendors_ws()                        # 1 open
+    all_rows  = ws.get_all_values()                     # 1 read — headers + data
+    # Build row-number index: name → row index in all_rows (0-based)
+    name_to_row: dict = {}
+    for i, r in enumerate(all_rows):
+        if i == 0:
+            continue   # skip header
+        cell_name = str(r[0]).strip() if r else ""
+        if cell_name:
+            name_to_row[cell_name] = i  # 0-based
+
+    updates: list = []      # for batch_update
+    appends: list = []      # rows to append at the end
+    cache = dict(st.session_state.get("ri_vendors_cache") or {})
+
+    for v in vendors:
+        name      = v["name"]
+        lead_time = v["lead_time"]
+        contact   = v.get("contact", "")
+        row_data  = [name, lead_time, contact]
+        if name in name_to_row:
+            sheet_row = name_to_row[name] + 1   # 1-based sheet row
+            updates.append({
+                "range":  f"A{sheet_row}:C{sheet_row}",
+                "values": [row_data],
+            })
+        else:
+            appends.append(row_data)
+        cache[name] = {"lead_time": lead_time, "contact": contact}
+
+    if updates:
+        ws.batch_update(updates)         # 1 write for all updates
+    for row_data in appends:
+        ws.append_row(row_data)          # 1 write per new vendor (rare)
+
+    st.session_state["ri_vendors_cache"] = cache
+
+
+def _ri_delete_vendor(name: str) -> None:
+    ws    = _ri_vendors_ws()
+    cache = dict(st.session_state.get("ri_vendors_cache") or {})
+    for cell in reversed(ws.findall(name, in_column=1)):
+        ws.delete_rows(cell.row)
+    cache.pop(name, None)
+    st.session_state["ri_vendors_cache"] = cache
+    iv = dict(st.session_state.get("ri_item_vendor_cache") or {})
+    for iid, v in list(iv.items()):
+        if v == name:
+            iv.pop(iid)
+    st.session_state["ri_item_vendor_cache"] = iv
+
+
+def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
+    st.subheader("📊 Restock Intelligence")
+
+    if not auth_ok:
+        st.warning("⚠️ Connect Zoho credentials first (sidebar).")
+        return
+
+    # Load vendor lead-time config from GSheets (once per session)
+    _ri_load_vendors()
+
+    # ── Upload bar (always visible at top) ────────────────────────────────────
+    uc1, uc2 = st.columns(2)
+    with uc1:
+        items_export_file = st.file_uploader(
+            "📦 Zoho Items Export CSV",
+            type=["csv"], key="ri_items_export_upload",
+            help=(
+                "Zoho Inventory → Items → Export. "
+                "Loads Preferred Vendor for every item — no API calls, no rate limits."
+            ),
+        )
+        if items_export_file:
+            try:
+                export_map = _ri_parse_items_export(items_export_file)
+                st.session_state["ri_item_vendor_cache"] = export_map
+                st.success(f"✅ Vendor info loaded for {len(export_map) // 2} items.")
+            except Exception as _e:
+                st.error(f"Parse error: {_e}")
+        elif st.session_state.get("ri_item_vendor_cache"):
+            n = len(st.session_state["ri_item_vendor_cache"]) // 2
+            st.caption(f"📦 Items export active — {n} items mapped to vendors.")
+
+    with uc2:
+        sales_csv_file = st.file_uploader(
+            "📈 Sales by Item CSV",
+            type=["csv"], key="ri_csv_upload",
+            help="Zoho Inventory → Reports → Sales by Item → Export.",
+        )
+        csv_days_inp = st.number_input(
+            "Report covers (days)", min_value=1, max_value=365,
+            value=st.session_state.get("ri_csv_days", 30), step=1, key="ri_csv_days",
+        )
+        if sales_csv_file is not None:
+            try:
+                csv_sales_parsed = _ri_parse_sales_csv(sales_csv_file)
+                st.session_state["ri_csv_sales"] = csv_sales_parsed
+                st.success(f"✅ Velocity loaded for {len(csv_sales_parsed)} items.")
+            except Exception as _ce:
+                st.error(f"CSV parse error: {_ce}")
+        elif st.session_state.get("ri_csv_sales"):
+            n = len(st.session_state["ri_csv_sales"])
+            d = st.session_state.get("ri_csv_days", 30)
+            st.caption(f"📈 Velocity active — {n} items over {d} days.")
+
+    st.divider()
+
+    # ── Settings (compact inline row) ─────────────────────────────────────────
+    s1, s2, s3 = st.columns(3)
+    with s1:
+        st.number_input(
+            "Lead Time (days)", min_value=1, max_value=30,
+            value=st.session_state.get("ri_lead_time", 2),
+            step=1, key="ri_lead_time",
+            help="Days from order placed to stock arriving.",
+        )
+    with s2:
+        st.number_input(
+            "Safety Buffer (days)", min_value=1, max_value=30,
+            value=st.session_state.get("ri_safety_days", 3),
+            step=1, key="ri_safety_days",
+            help="Extra buffer days on top of lead time.",
+        )
+    with s3:
+        st.number_input(
+            "Min Stock Buffer (units)", min_value=0, max_value=500,
+            value=st.session_state.get("ri_min_buffer", 20),
+            step=5, key="ri_min_buffer",
+            help="Minimum units always kept in stock. Sugg.Reorder = max(velocity formula, this).",
+        )
+
+    # ── Vendor lead times expander ────────────────────────────────────────────
+    vendors_cache = st.session_state.get("ri_vendors_cache") or {}
+    with st.expander(
+        f"🏭 Vendor Lead Times — {len(vendors_cache)} configured",
+        expanded=not vendors_cache,
+    ):
+        if not _gs_configured():
+            st.warning("Google Sheets not configured. Set up in Tab 6 first.")
+        else:
+            vm_left, vm_right = st.columns([2, 3])
+
+            with vm_left:
+                st.caption(
+                    "Fetch vendors from Zoho Inventory, set lead times, then save. "
+                    "Each item's Sugg.Reorder will use its vendor's lead time."
+                )
+                if st.button("🔄 Fetch Vendors from Zoho", key="ri_vfetch"):
+                    with st.spinner("Fetching vendors from Zoho…"):
+                        zoho_vendors = _ri_fetch_zoho_vendors(get_token())
+                    st.session_state["ri_zoho_vendors_raw"] = zoho_vendors
+                    if not zoho_vendors:
+                        st.warning("No vendors found. Add contacts with type 'Vendor' in Zoho Inventory first.")
+
+                zoho_vendors_raw = st.session_state.get("ri_zoho_vendors_raw", [])
+                if zoho_vendors_raw:
+                    st.markdown("**Set lead times & save:**")
+                    for i, zv in enumerate(zoho_vendors_raw):
+                        vname = zv["name"]
+                        contact_hint = zv["phone"] or zv["email"] or ""
+                        existing_lt = (vendors_cache.get(vname) or {}).get("lead_time", 2)
+                        row_cols = st.columns([3, 2])
+                        with row_cols[0]:
+                            st.markdown(
+                                f"**{vname}**"
+                                + (f"  \n`{contact_hint}`" if contact_hint else "")
+                            )
+                        with row_cols[1]:
+                            lt_val = st.number_input(
+                                "Lead days", min_value=0, max_value=60,
+                                value=existing_lt, step=1,
+                                key=f"ri_vlt_{i}", label_visibility="collapsed",
+                            )
+                        st.session_state[f"ri_vlt_val_{vname}"] = int(lt_val)
+
+                    if st.button("💾 Save All Vendors", key="ri_vsave_all", type="primary"):
+                        batch = [
+                            {
+                                "name":      zv["name"],
+                                "lead_time": st.session_state.get(f"ri_vlt_val_{zv['name']}", 2),
+                                "contact":   zv["phone"] or zv["email"] or "",
+                            }
+                            for zv in zoho_vendors_raw
+                        ]
+                        with st.spinner("Saving to Google Sheets…"):
+                            _ri_save_vendors_batch(batch)
+                        st.success(f"✅ {len(batch)} vendor(s) saved.")
+                        st.session_state.pop("ri_zoho_vendors_raw", None)
+                        st.rerun()
+
+                st.divider()
+                del_opts = list(vendors_cache.keys())
+                if del_opts:
+                    to_del = st.selectbox("Remove vendor:", ["—"] + del_opts, key="ri_vdel")
+                    if to_del != "—" and st.button("🗑️ Remove", key="ri_vdelbtn"):
+                        with st.spinner("Deleting…"):
+                            _ri_delete_vendor(to_del)
+                        st.rerun()
+
+            with vm_right:
+                st.markdown("**Configured Vendors**")
+                if not vendors_cache:
+                    st.caption("Fetch from Zoho on the left to get started.")
+                else:
+                    st.dataframe(
+                        pd.DataFrame([
+                            {"Vendor": k, "Lead Time (days)": v["lead_time"], "Contact": v["contact"]}
+                            for k, v in vendors_cache.items()
+                        ]),
+                        use_container_width=True, hide_index=True,
+                    )
+
+    # ── Fetch ─────────────────────────────────────────────────────────────────
+    fc1, fc2 = st.columns([2, 5])
+    with fc1:
+        fetch_btn = st.button("🔄 Fetch Stock Data", type="primary", use_container_width=True)
+    with fc2:
+        ri_cache = st.session_state.get("ri_cache")
+        if ri_cache:
+            st.caption(f"Last fetched: **{ri_cache['fetched_at']}** · Click to refresh")
+        else:
+            st.caption("Fetches all active items + item group variants from Zoho.")
+
+    if fetch_btn:
+        with st.spinner("Fetching items from Zoho (items + item groups)…"):
+            try:
+                items = _ri_fetch_items(get_token())
+                st.session_state["ri_cache"] = {
+                    "items":      items,
+                    "fetched_at": datetime.now().strftime("%d %b %Y, %I:%M %p"),
+                }
+                st.rerun()
+            except Exception as _e:
+                st.error(f"Fetch failed: {_e}")
+
+    ri_cache = st.session_state.get("ri_cache")
+    if not ri_cache:
+        return
+
+    # ── Compute ───────────────────────────────────────────────────────────────
+    lead_time         = int(st.session_state.get("ri_lead_time",   2))
+    safety_days       = int(st.session_state.get("ri_safety_days", 3))
+    min_buffer        = int(st.session_state.get("ri_min_buffer",  20))
+    csv_sales         = st.session_state.get("ri_csv_sales")
+    csv_days          = int(st.session_state.get("ri_csv_days",    30))
+    item_vendor_cache = st.session_state.get("ri_item_vendor_cache") or {}
+    vendor_lead_times = {n: v["lead_time"] for n, v in vendors_cache.items()}
+
+    df = _ri_compute(
+        ri_cache["items"], lead_time, safety_days,
+        csv_sales=csv_sales, csv_days=csv_days, min_buffer=min_buffer,
+        item_vendor_map=item_vendor_cache,
+        vendor_lead_times=vendor_lead_times,
+    )
+
+    if df.empty:
+        st.info("No active items found in Zoho Inventory.")
+        return
+
+    # ── Summary metrics ────────────────────────────────────────────────────────
+    n_critical = int((df["Status"] == "🔴 Critical").sum())
+    n_watch    = int((df["Status"] == "🟡 Watch").sum())
+    n_safe     = int((df["Status"] == "🟢 Safe").sum())
+    n_inactive = int((df["Status"] == "⚫ Inactive").sum())
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("🔴 Critical", n_critical, help="Open orders exceed stock")
+    m2.metric("🟡 Watch",    n_watch,    help="Stock below reorder level")
+    m3.metric("🟢 Safe",     n_safe,     help="Stock healthy")
+    m4.metric("⚫ Inactive", n_inactive, help="No stock, no pending orders")
+
+    st.divider()
+
+    # ── Filter + table ─────────────────────────────────────────────────────────
+    fa, fb = st.columns([3, 2])
+    with fa:
+        search_q = st.text_input(
+            "🔍 Search items", value="", placeholder="e.g. Fancy Swan, wire, kundan…",
+            key="ri_search", label_visibility="collapsed",
+        )
+    with fb:
+        all_statuses = sorted(df["Status"].unique().tolist())
+        default_show = [s for s in all_statuses if s in ("🔴 Critical", "🟡 Watch")]
+        show = st.multiselect("Show status:", all_statuses, default=default_show, key="ri_filter")
+
+    disp = df.copy()
+    if search_q:
+        q = search_q.strip().lower()
+        disp = disp[
+            disp["Item Name"].str.lower().str.contains(q, na=False) |
+            disp["SKU"].astype(str).str.lower().str.contains(q, na=False)
+        ]
+    elif show:
+        disp = disp[disp["Status"].isin(show)]
+
+    _PO_HIDE_REASONS = [
+        "Placeholder (old name)",
+        "Coming Soon",
+        "Discontinued",
+        "Out of Season",
+        "Other",
+    ]
+    po_hidden: dict = st.session_state.get("ri_po_hidden") or {}
+
+    # Pre-populate Hide? from current hidden state
+    disp.insert(0, "Hide?", disp["_item_id"].isin(po_hidden))
+
+    vendor_opts   = [""] + list(vendors_cache.keys())
+    editable_cols = {"Hide?", "Vendor"}
+    view_cols     = ["Hide?", "Vendor"] + [
+        c for c in disp.columns if not c.startswith("_") and c not in editable_cols
+    ]
+    disabled_cols = [c for c in view_cols if c not in editable_cols]
+
+    col_cfg: dict = {
+        "Hide?":        st.column_config.CheckboxColumn("Hide?",        width=60),
+        "Vendor":       st.column_config.SelectboxColumn(
+                            "Vendor", options=vendor_opts, width=140,
+                            help="Assign vendor — their lead time applies to Sugg.Reorder"),
+        "Status":       st.column_config.TextColumn("Status",           width=120),
+        "Item Name":    st.column_config.TextColumn("Item Name",        width=210),
+        "SKU":          st.column_config.TextColumn("SKU",              width=100),
+        "Stock":        st.column_config.NumberColumn("Stock",          width=70),
+        "Pending Ord.": st.column_config.NumberColumn("Pending Ord.",   width=100,
+                        help="Units in confirmed open orders (committed stock)"),
+        "Shortfall":    st.column_config.TextColumn("Shortfall",        width=85,
+                        help="Units you can't ship from current stock"),
+        "Reorder Pt":   st.column_config.NumberColumn("Reorder Pt",    width=95),
+        "Sugg.Reorder": st.column_config.NumberColumn("Sugg.Reorder",  width=110),
+        "Priority":     st.column_config.NumberColumn("Priority",       width=80),
+    }
+    if csv_sales:
+        col_cfg["Vel/Day"]   = st.column_config.NumberColumn("Vel/Day",  width=80)
+        col_cfg["Days Left"] = st.column_config.TextColumn("Days Left",  width=80)
+
+    edited = st.data_editor(
+        disp,
+        column_order=view_cols,
+        column_config=col_cfg,
+        disabled=disabled_cols,
+        use_container_width=True,
+        hide_index=True,
+        key="ri_main_table",
+    )
+
+    # ── Hide action bar (below table) ─────────────────────────────────────────
+    checked_mask = edited["Hide?"] == True
+    n_checked    = int(checked_mask.sum())
+    n_hidden     = len(po_hidden)
+
+    ab1, ab2, ab3 = st.columns([2, 2, 3])
+    with ab1:
+        hide_reason = st.selectbox(
+            "Reason for hiding:",
+            _PO_HIDE_REASONS,
+            key="ri_hide_reason",
+            label_visibility="collapsed",
+            disabled=n_checked == 0,
+        )
+    with ab2:
+        if st.button(
+            f"🙈 Hide {n_checked} selected" if n_checked else "🙈 Hide Selected",
+            key="ri_hide_apply",
+            type="primary",
+            disabled=n_checked == 0,
+        ):
+            new_hidden = dict(po_hidden)
+            for _, row in edited[checked_mask].iterrows():
+                new_hidden[row["_item_id"]] = hide_reason
+            st.session_state["ri_po_hidden"] = new_hidden
+            st.rerun()
+    with ab3:
+        if n_hidden:
+            hidden_names = [
+                next(
+                    (i.get("name", iid) for i in (ri_cache.get("items") or [])
+                     if str(i.get("item_id", "")) == iid),
+                    iid,
+                )
+                for iid in po_hidden
+            ]
+            st.caption(
+                f"🙈 **{n_hidden} hidden from PO:** {', '.join(hidden_names[:3])}"
+                + (f" +{n_hidden - 3} more" if n_hidden > 3 else "")
+                + " — uncheck & re-apply to restore, or "
+            )
+
+    if n_hidden:
+        if st.button("↩️ Unhide All", key="ri_unhide_all"):
+            st.session_state["ri_po_hidden"] = {}
+            st.rerun()
+
+    # ── Vendor override (session only — CSV is source of truth) ───────────────
+    orig_vendor = disp["Vendor"].fillna("").tolist()
+    new_vendor  = edited["Vendor"].fillna("").tolist()
+    vendor_changes: dict = {}
+    for idx, (orig, new_v) in enumerate(zip(orig_vendor, new_vendor)):
+        if orig != new_v:
+            iid   = edited.iloc[idx]["_item_id"]
+            new_v = str(new_v or "").strip()
+            vendor_changes[iid] = new_v
+    if vendor_changes:
+        if st.button(
+            f"💾 Apply {len(vendor_changes)} vendor change(s)",
+            key="ri_save_vendor_assign", type="primary",
+        ):
+            iv = dict(st.session_state.get("ri_item_vendor_cache") or {})
+            for iid, vname in vendor_changes.items():
+                iv[iid] = vname
+                for item in (ri_cache.get("items") or []):
+                    if str(item.get("item_id", "")) == iid:
+                        item["vendor_name"] = vname
+            st.session_state["ri_item_vendor_cache"] = iv
+            st.success("✅ Vendor updated for this session.")
+            st.rerun()
+    else:
+        st.caption("📌 Edit the **Vendor** column to assign, or re-upload the Items Export CSV to bulk-load.")
+
+    # ── Purchase Order Draft ───────────────────────────────────────────────────
+    urgent_all = df[df["Status"].isin(["🔴 Critical", "🟡 Watch"])].copy()
+    if not urgent_all.empty:
+        st.divider()
+        st.subheader("🛒 Purchase Order Draft")
+
+        # Filter out items hidden via the main table checkboxes
+        po_hidden = st.session_state.get("ri_po_hidden") or {}
+        urgent = urgent_all[~urgent_all["_item_id"].isin(po_hidden)].copy()
+
+        if urgent.empty:
+            st.info("All urgent items are hidden from PO. Uncheck them in the table above to restore.")
+        else:
+            def _build_po(rows: pd.DataFrame) -> pd.DataFrame:
+                po_cols = ["Item Name", "SKU", "Vendor", "Stock", "Pending Ord.", "Shortfall",
+                           "Reorder Pt", "Sugg.Reorder", "Status"]
+                po = rows[[c for c in po_cols if c in rows.columns]].copy()
+                if csv_sales and "Vel/Day" in rows.columns:
+                    po["Vel/Day"]   = rows["Vel/Day"]
+                    po["Order Qty"] = (
+                        rows["Vel/Day"] * (lead_time + safety_days + 14)
+                    ).round().clip(lower=1).astype(int)
+                else:
+                    po["Order Qty"] = rows.apply(
+                        lambda r: max(
+                            int(r["Sugg.Reorder"]) if r["Sugg.Reorder"] else 0,
+                            int(r["Shortfall"]) if r["Shortfall"] != "" else 0,
+                            1,
+                        ),
+                        axis=1,
+                    )
+                return po
+
+            today_str = date.today().isoformat()
+
+            all_vendors_in_po  = sorted(urgent["Vendor"].fillna("").unique().tolist())
+            named_vendors      = [v for v in all_vendors_in_po if v]
+            unassigned_present = "" in all_vendors_in_po or urgent["Vendor"].isna().any()
+
+            tab_labels = [f"🏭 {v}" for v in named_vendors]
+            if unassigned_present:
+                tab_labels.append("❓ Unassigned")
+            tab_labels.append("📋 All Items")
+
+            po_tabs = st.tabs(tab_labels)
+            tab_idx = 0
+
+            for vendor in named_vendors:
+                vinfo  = vendors_cache.get(vendor, {})
+                vlt    = vinfo.get("lead_time", lead_time)
+                vcont  = vinfo.get("contact", "")
+                v_rows = urgent[urgent["Vendor"] == vendor].copy()
+                po     = _build_po(v_rows)
+                with po_tabs[tab_idx]:
+                    st.caption(
+                        f"**{vendor}** · Lead time: **{vlt} days**"
+                        + (f" · Contact: {vcont}" if vcont else "")
+                    )
+                    st.dataframe(po, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        f"📥 Download PO — {vendor}",
+                        po.to_csv(index=False).encode("utf-8"),
+                        f"PO_{vendor.replace(' ', '_')}_{today_str}.csv",
+                        "text/csv",
+                        key=f"ri_po_dl_{vendor}",
+                    )
+                tab_idx += 1
+
+            if unassigned_present:
+                u_rows = urgent[urgent["Vendor"].fillna("") == ""].copy()
+                po     = _build_po(u_rows)
+                with po_tabs[tab_idx]:
+                    st.caption("⚠️ These items have no vendor assigned. Edit the Vendor column above.")
+                    st.dataframe(po, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "📥 Download PO — Unassigned",
+                        po.to_csv(index=False).encode("utf-8"),
+                        f"PO_Unassigned_{today_str}.csv",
+                        "text/csv",
+                        key="ri_po_dl_unassigned",
+                    )
+                tab_idx += 1
+
+            po_all = _build_po(urgent)
+            with po_tabs[tab_idx]:
+                st.caption("Combined PO — all visible urgent items across all vendors.")
+                st.dataframe(po_all, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "📥 Download Combined PO (All Vendors)",
+                    po_all.to_csv(index=False).encode("utf-8"),
+                    f"PO_All_{today_str}.csv",
+                    "text/csv",
+                    key="ri_po_dl_all",
+                )
+
+    # ── Update reorder points in Zoho ─────────────────────────────────────────
+    changed = df[df["Sugg.Reorder"] != df["Reorder Pt"]].copy()
+    if not changed.empty and csv_sales:
+        st.divider()
+        with st.expander(
+            f"🔧 Update Reorder Points in Zoho ({len(changed)} items differ)",
+            expanded=False,
+        ):
+            st.caption(f"**{len(changed)} API calls** — one PUT per item.")
+            st.dataframe(
+                changed[["Item Name", "SKU", "Reorder Pt", "Sugg.Reorder", "Status"]],
+                use_container_width=True, hide_index=True,
+            )
+            if st.button(
+                f"⚡ Update {len(changed)} Reorder Point(s) in Zoho",
+                type="primary", key="ri_update_btn",
+            ):
+                _ri_update_reorder_points(changed, dry_run)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 8 — WEBP CONVERTER
 # ══════════════════════════════════════════════════════════════════════════════
 
 def tab_webp_converter():
