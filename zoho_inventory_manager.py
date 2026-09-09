@@ -3145,15 +3145,19 @@ def _ri_compute(
 
         # ── Status ────────────────────────────────────────────────────────────
         if has_csv and vel > 0:
-            # Mode B: velocity-based
+            # Mode B: velocity-based — but ALSO honour reorder_level
             ds = days_stock if isinstance(days_stock, float) else 999
             thresh = lead_time + safety_days
-            if ds <= thresh:
+            if ds <= thresh or stock <= 0:
                 status = "🔴 Critical"
             elif ds <= 14:
                 status = "🟡 Watch"
             else:
                 status = "🟢 Safe"
+            # Bug 1 fix: if stock is below reorder level, never let it be Safe —
+            # days-left alone is not enough; the buffer is already depleted.
+            if status == "🟢 Safe" and reorder > 0 and stock < reorder:
+                status = "🟡 Watch"
         else:
             # Mode A: committed_stock-based
             if stock <= 0 and committed == 0 and reorder > 0:
@@ -3171,6 +3175,11 @@ def _ri_compute(
         if has_csv and vel > 0:
             ds = days_stock if isinstance(days_stock, float) else 999
             priority = round(100 / max(ds, 0.1), 1) if ds < 999 else 0.0
+        elif reorder > 0 and stock < reorder:
+            # Bug 2 fix: zero-velocity Ghost OOS items — priority from reorder deficit
+            # so they sort above healthy items, not buried at the bottom
+            deficit_pct = round((reorder - stock) / max(reorder, 1) * 100, 1)
+            priority = deficit_pct
         else:
             priority = round((committed / max(stock, 1)) * 100, 1) if committed > 0 else 0.0
 
