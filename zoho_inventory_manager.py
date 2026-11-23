@@ -313,9 +313,9 @@ def _db_all_prefs() -> list[dict]:
     )
 
 
-RATE_DELAY     = 0.3   # seconds between API calls — HTTP round-trip (~0.3s) + this stays under 100/min
-CALL_WARN      = 70    # warn in sidebar above this many calls
-CALL_HARD_STOP = 90    # refuse further writes until counter is reset
+RATE_DELAY     = 0.25  # seconds between API calls — 0.25s delay + ~0.3s network ≈ 55s/100 calls, safely under Zoho's 100/min limit
+CALL_WARN      = 85    # warn in sidebar above this many calls
+CALL_HARD_STOP = 200   # internal guard only — Zoho's actual limit is 100/min; sliding window handles safety
 
 def _gen_sku() -> int:
     """
@@ -680,6 +680,76 @@ def create_package(token: str, salesorder_id: str, line_items: list,
     _tick()
     data = resp.json()
     _raise_if_auth_error(data, f"POST /packages (so_id={salesorder_id})")
+    return data
+
+
+def fetch_packages_for_salesorder(token: str, salesorder_id: str) -> list:
+    """Fetch all packages for a sales order. Used as fallback when detail packages are empty."""
+    _call_guard()
+    resp = requests.get(
+        f"{API_BASE}/packages",
+        params={"organization_id": ORG_ID, "salesorder_id": salesorder_id},
+        headers=_hdrs(token), timeout=15,
+    )
+    _tick()
+    data = resp.json()
+    _raise_if_auth_error(data, "GET /packages")
+    return data.get("packages", [])
+
+
+def fetch_shipments_for_salesorder(token: str, salesorder_id: str) -> list:
+    """Fetch all shipment orders for a sales order."""
+    _call_guard()
+    resp = requests.get(
+        f"{API_BASE}/shipmentorders",
+        params={"organization_id": ORG_ID, "salesorder_id": salesorder_id},
+        headers=_hdrs(token), timeout=15,
+    )
+    _tick()
+    data = resp.json()
+    _raise_if_auth_error(data, "GET /shipmentorders")
+    return data.get("shipmentorders", [])
+
+
+def mark_shipment_shipped(token: str, shipmentorder_id: str) -> dict:
+    """Mark a shipment order as shipped (Open → Shipped)."""
+    _call_guard()
+    resp = requests.post(
+        f"{API_BASE}/shipmentorders/{shipmentorder_id}/status/shipped",
+        params={"organization_id": ORG_ID},
+        headers=_hdrs(token), timeout=15,
+    )
+    _tick()
+    data = resp.json()
+    _raise_if_auth_error(data, f"POST /shipmentorders/{shipmentorder_id}/status/shipped")
+    return data
+
+
+def mark_shipment_delivered(token: str, shipmentorder_id: str) -> dict:
+    """Mark a shipment as delivered (Shipped → Delivered)."""
+    _call_guard()
+    resp = requests.post(
+        f"{API_BASE}/shipmentorders/{shipmentorder_id}/status/delivered",
+        params={"organization_id": ORG_ID},
+        headers=_hdrs(token), timeout=15,
+    )
+    _tick()
+    data = resp.json()
+    _raise_if_auth_error(data, f"POST /shipmentorders/{shipmentorder_id}/status/delivered")
+    return data
+
+
+def mark_salesorder_fulfilled(token: str, salesorder_id: str) -> dict:
+    """Fallback: mark a sales order as fulfilled directly via status endpoint."""
+    _call_guard()
+    resp = requests.post(
+        f"{API_BASE}/salesorders/{salesorder_id}/status/fulfilled",
+        params={"organization_id": ORG_ID},
+        headers=_hdrs(token), timeout=15,
+    )
+    _tick()
+    data = resp.json()
+    _raise_if_auth_error(data, f"POST /salesorders/{salesorder_id}/status/fulfilled")
     return data
 
 
@@ -2258,6 +2328,18 @@ def _lbl_preview_html(row: dict, fs: int = 8) -> str:
 </p>"""
 
 
+def _extract_line_items(order_dict: dict) -> list:
+    """Extract shippable line_items from any order dict (list or detail response)."""
+    return [
+        {
+            "so_line_item_id": li.get("line_item_id"),
+            "quantity":        float(li.get("quantity") or 0),
+        }
+        for li in order_dict.get("line_items", [])
+        if float(li.get("quantity") or 0) > 0
+    ]
+
+
 def _mark_orders_shipped(
     order_ids: list,
     order_nums: list,
@@ -2267,8 +2349,16 @@ def _mark_orders_shipped(
     dispatch_date: str,
     pkg_notes: str,
     dry_run: bool,
+    order_list_data: dict = None,
 ):
-    """Create package + shipment for each selected order via Zoho API."""
+    """Create package + shipment for each selected order via Zoho API.
+
+    Optimised flow:
+    1. Use pre-fetched list data for line_items when available (skips detail fetch).
+    2. Try create_package directly — handle 36012 (already exists) without detail fetch.
+    3. Only fall back to get_salesorder_detail when absolutely needed.
+    """
+    order_list_data = order_list_data or {}
     prog  = st.progress(0, "Marking orders as shipped…")
     total = max(len(order_ids), 1)
     try:
@@ -2283,71 +2373,64 @@ def _mark_orders_shipped(
                     prog.progress((idx + 1) / total)
                     continue
 
-                _log(onum, "SHIP", "🔄 Attempting", oid, f"salesorder_id={oid}")
-                detail = get_salesorder_detail(token, oid)
-                order_status = detail.get("status", "")
-                is_fulfilled  = detail.get("is_manually_fulfilled", False)
-                # Log SO detail keys to reveal package-related fields
-                pkg_keys = [k for k in detail.keys() if "pack" in k.lower() or "ship" in k.lower()]
-                _log(onum, "SHIP", "🔑 Detail Keys", oid,
-                     f"pkg/ship keys: {pkg_keys} | "
-                     f"packages_in_detail: {detail.get('packages', 'NOT_FOUND')}")
-                _log(onum, "SHIP", "ℹ️ Order State", oid,
-                     f"status={order_status} | "
-                     f"shipment_status={detail.get('shipment_status')} | "
-                     f"line_items={len(detail.get('line_items',[]))} | "
-                     f"is_manually_fulfilled={is_fulfilled}")
-                # Skip orders already fulfilled or shipped
-                if order_status in ("fulfilled", "shipped") or is_fulfilled:
-                    _log(onum, "SHIP", "⏭️ Skipped", oid,
-                         f"Already {order_status} — no package needed.")
+                # Fast path: use list data if available (avoids detail fetch)
+                list_order  = order_list_data.get(oid, {})
+                list_status = list_order.get("status", "")
+                line_items  = _extract_line_items(list_order)
+                detail_fetched = False
+                detail = {}
+
+                # Skip check using list status (no API call needed)
+                if list_status in ("fulfilled", "shipped"):
+                    _log(onum, "SHIP", "⏭️ Skipped", oid, f"Already {list_status}.")
                     prog.progress((idx + 1) / total)
                     continue
-                # Use quantity (ordered) — quantity_backordered can equal
-                # full order amount pre-fulfillment, causing code 36012
-                line_items = [
-                    {
-                        "so_line_item_id": li.get("line_item_id"),
-                        "quantity":        float(li.get("quantity") or 0),
-                    }
-                    for li in detail.get("line_items", [])
-                    if float(li.get("quantity") or 0) > 0
-                ]
-                _log(onum, "SHIP", "📦 Line Items", oid,
-                     f"{len(line_items)} items | "
-                     + ", ".join(f"{li['so_line_item_id']}\u00d7{li['quantity']}"
-                                 for li in line_items[:3])
-                     + ("\u2026" if len(line_items) > 3 else ""))
+
+                # Fetch detail only if line_items missing from list data
+                if not line_items:
+                    detail = get_salesorder_detail(token, oid)
+                    detail_fetched = True
+                    order_status = detail.get("status", "")
+                    if order_status in ("fulfilled", "shipped") or detail.get("is_manually_fulfilled"):
+                        _log(onum, "SHIP", "⏭️ Skipped", oid, f"Already {order_status}.")
+                        prog.progress((idx + 1) / total)
+                        continue
+                    line_items = _extract_line_items(detail)
+
                 if not line_items:
                     _log(onum, "SHIP", "⏭️ Skipped", "", "No shippable quantities.")
                     prog.progress((idx + 1) / total)
                     continue
 
-                # Zoho Commerce auto-creates packages — pull from SO detail directly.
-                # This is faster and correct; avoid GET /packages which doesn't filter reliably.
-                detail_pkgs = detail.get("packages", [])
-                if detail_pkgs:
-                    pkg_id = detail_pkgs[0].get("package_id", "")
-                    _log(onum, "SHIP", "ℹ️ Reusing Package", pkg_id,
-                         f"Found {len(detail_pkgs)} package(s) in SO detail — "
-                         f"shipment_status={detail_pkgs[0].get('shipment_status')}")
-                else:
-                    pkg_resp = create_package(
-                        token, oid, line_items,
-                        pkg_date=dispatch_date,
-                        notes=pkg_notes,
-                    )
-                    if pkg_resp.get("code") != 0:
-                        _log(onum, "SHIP", "❌ Error", "", f"Package: {pkg_resp.get('message')} | {pkg_resp}")
-                        prog.progress((idx + 1) / total)
-                        continue
+                # Try create_package directly
+                pkg_resp = create_package(
+                    token, oid, line_items,
+                    pkg_date=dispatch_date,
+                    notes=pkg_notes,
+                )
+                if pkg_resp.get("code") == 0:
                     pkg_id = (pkg_resp.get("package") or {}).get("package_id", "")
-                    _log(onum, "SHIP", "✅ Package Created", pkg_id, "New package created.")
-
-                if not pkg_id:
-                    _log(onum, "SHIP", "❌ Error", "", "Could not determine package_id — no packages in SO detail.")
+                    _log(onum, "SHIP", "✅ Package Created", pkg_id)
+                elif pkg_resp.get("code") == 36012 or "already" in str(pkg_resp.get("message", "")).lower():
+                    # Package already exists — try to get pkg_id from response first
+                    pkg_id = str((pkg_resp.get("package") or {}).get("package_id", ""))
+                    if not pkg_id:
+                        if not detail_fetched:
+                            detail = get_salesorder_detail(token, oid)
+                            detail_fetched = True
+                        detail_pkgs = detail.get("packages", [])
+                        pkg_id = detail_pkgs[0].get("package_id", "") if detail_pkgs else ""
+                    _log(onum, "SHIP", "ℹ️ Reusing Package", pkg_id, "Package already existed.")
+                else:
+                    _log(onum, "SHIP", "❌ Error", "", f"Package: {pkg_resp.get('message')}")
                     prog.progress((idx + 1) / total)
                     continue
+
+                if not pkg_id:
+                    _log(onum, "SHIP", "❌ Error", "", "No package_id found.")
+                    prog.progress((idx + 1) / total)
+                    continue
+
                 shp_resp = create_shipment(
                     token,
                     salesorder_id=oid,
@@ -2360,18 +2443,243 @@ def _mark_orders_shipped(
                 )
                 if shp_resp.get("code") == 0:
                     _log(onum, "SHIP", "✅ Shipped", pkg_id,
-                         f"{carrier or 'manual'} | "
-                         f"Track: {tracking_number or '—'} | "
-                         f"₹{shipping_charge:.0f} | {dispatch_date}")
+                         f"{carrier or 'manual'} | ₹{shipping_charge:.0f} | {dispatch_date}")
                 else:
                     _log(onum, "SHIP", "❌ Error", pkg_id,
-                         f"Shipment: {shp_resp.get('message')} | {shp_resp}")
+                         f"Shipment: {shp_resp.get('message')}")
             except Exception as row_exc:
                 _log(onum, "SHIP", "❌ Error", "", str(row_exc))
             prog.progress((idx + 1) / total)
 
         prog.empty()
         st.success("Done — check the Push Log tab.")
+        st.rerun()
+    except Exception as exc:
+        st.error(str(exc))
+
+
+
+def _mark_orders_delivered(
+    order_ids: list,
+    order_nums: list,
+    carrier: str,
+    tracking_number: str,
+    shipping_charge: float,
+    dispatch_date: str,
+    pkg_notes: str,
+    dry_run: bool,
+):
+    """Create package + shipment (if needed) then mark as delivered for each order."""
+    prog  = st.progress(0, "Marking orders as delivered…")
+    total = max(len(order_ids), 1)
+    try:
+        token = get_token()
+        for idx, (oid, onum) in enumerate(zip(order_ids, order_nums)):
+            try:
+                if dry_run:
+                    _log(onum, "DELIVER", "🔬 Dry Run", "",
+                         f"Would deliver via {carrier or 'manual'} | "
+                         f"Track: {tracking_number or '—'} | Date: {dispatch_date}")
+                    prog.progress((idx + 1) / total)
+                    continue
+
+                _log(onum, "DELIVER", "🔄 Attempting", oid)
+                detail       = get_salesorder_detail(token, oid)
+                order_status = detail.get("status", "")
+                is_fulfilled = detail.get("is_manually_fulfilled", False)
+                shipment_status = detail.get("shipment_status", "")
+
+                if order_status == "fulfilled" or is_fulfilled:
+                    _log(onum, "DELIVER", "⏭️ Skipped", oid, "Already fulfilled.")
+                    prog.progress((idx + 1) / total)
+                    continue
+
+                # ── Step 1: Ensure a shipment exists ──────────────────────────
+                detail_pkgs = detail.get("packages", [])
+                shipment_id = ""
+
+                # If order is already shipped — find existing shipment_id directly
+                # This skips create_package + create_shipment (saves 2 API calls)
+                if order_status == "shipped" or shipment_status in ("shipped", "delivered"):
+                    for pkg in detail_pkgs:
+                        sid = pkg.get("shipmentorder_id") or pkg.get("shipment_id", "")
+                        if sid:
+                            shipment_id = str(sid)
+                            _log(onum, "DELIVER", "ℹ️ Already Shipped — reusing shipment", shipment_id)
+                            break
+
+                # Not yet shipped — check if any package has a shipment
+                if not shipment_id:
+                    for pkg in detail_pkgs:
+                        sid = pkg.get("shipment_id") or pkg.get("shipmentorder_id", "")
+                        if sid:
+                            shipment_id = str(sid)
+                            _log(onum, "DELIVER", "ℹ️ Found Shipment", shipment_id)
+                            break
+
+                if not shipment_id:
+                    # Need to create package + shipment first
+                    line_items = [
+                        {
+                            "so_line_item_id": li.get("line_item_id"),
+                            "quantity":        float(li.get("quantity") or 0),
+                        }
+                        for li in detail.get("line_items", [])
+                        if float(li.get("quantity") or 0) > 0
+                    ]
+                    if not line_items:
+                        _log(onum, "DELIVER", "⏭️ Skipped", "", "No shippable quantities.")
+                        prog.progress((idx + 1) / total)
+                        continue
+
+                    # Get or create package
+                    if detail_pkgs:
+                        pkg_id = detail_pkgs[0].get("package_id", "")
+                        _log(onum, "DELIVER", "ℹ️ Reusing Package", pkg_id)
+                    else:
+                        pkg_resp = create_package(
+                            token, oid, line_items,
+                            pkg_date=dispatch_date, notes=pkg_notes,
+                        )
+                        if pkg_resp.get("code") != 0:
+                            # Package creation failed — order likely already has a package
+                            # Zoho ignores salesorder_id filter on /packages, so fetch pages
+                            # and filter locally until we find the right package
+                            _log(onum, "DELIVER", "⚠️ Package create failed", "",
+                                 f"{pkg_resp.get('message')} — searching packages for this SO")
+                            pkg_id = ""
+                            for pkg_page in range(1, 10):   # max 9 pages = 1800 packages
+                                _call_guard()
+                                raw_pkg_resp = requests.get(
+                                    f"{API_BASE}/packages",
+                                    params={"organization_id": ORG_ID, "per_page": 200, "page": pkg_page},
+                                    headers=_hdrs(token), timeout=15,
+                                )
+                                _tick()
+                                raw_pkg_data = raw_pkg_resp.json()
+                                all_pkgs = raw_pkg_data.get("packages", [])
+                                matched = [p for p in all_pkgs if str(p.get("salesorder_id", "")) == str(oid)]
+                                if matched:
+                                    pkg_id = str(matched[0].get("package_id", ""))
+                                    _log(onum, "DELIVER", "ℹ️ Found Existing Package", pkg_id,
+                                         f"page={pkg_page}")
+                                    break
+                                if len(all_pkgs) < 200:   # last page, not found
+                                    break
+                            if not pkg_id:
+                                _log(onum, "DELIVER", "❌ Error", "",
+                                     f"Package: {pkg_resp.get('message')} — no package found for this SO")
+                                prog.progress((idx + 1) / total)
+                                continue
+                        else:
+                            pkg_id = (pkg_resp.get("package") or {}).get("package_id", "")
+                            _log(onum, "DELIVER", "✅ Package Created", pkg_id)
+
+                    if not pkg_id:
+                        _log(onum, "DELIVER", "❌ Error", "", "No package_id — skipped.")
+                        prog.progress((idx + 1) / total)
+                        continue
+
+                    # Create shipment
+                    shp_resp = create_shipment(
+                        token,
+                        salesorder_id=oid,
+                        package_id=pkg_id,
+                        carrier=carrier,
+                        tracking_number=tracking_number,
+                        shipping_charge=shipping_charge,
+                        ship_date=dispatch_date,
+                        notes=pkg_notes,
+                    )
+                    def _extract_shipment_id(obj: dict) -> str:
+                        """Try all known field names Zoho uses for shipment ID."""
+                        for key in ("shipmentorder_id", "shipment_id", "id"):
+                            val = obj.get(key, "")
+                            if val:
+                                return str(val)
+                        return ""
+
+                    if shp_resp.get("code") != 0:
+                        # Shipment creation failed — may already exist
+                        # Zoho ignores salesorder_id filter on /shipmentorders too,
+                        # so paginate and filter locally
+                        _log(onum, "DELIVER", "⚠️ Shipment create failed", "",
+                             f"{shp_resp.get('message')} — searching shipments for this SO")
+                        shipment_id = ""
+                        for shp_page in range(1, 10):   # max 9 pages = 1800 shipments
+                            _call_guard()
+                            raw_shp_resp = requests.get(
+                                f"{API_BASE}/shipmentorders",
+                                params={"organization_id": ORG_ID, "per_page": 200, "page": shp_page},
+                                headers=_hdrs(token), timeout=15,
+                            )
+                            _tick()
+                            raw_shp_data = raw_shp_resp.json()
+                            all_shps = raw_shp_data.get("shipmentorders", [])
+                            matched_shps = [s for s in all_shps if str(s.get("salesorder_id", "")) == str(oid)]
+                            if matched_shps:
+                                shipment_id = _extract_shipment_id(matched_shps[0])
+                                _log(onum, "DELIVER", "ℹ️ Found Existing Shipment", shipment_id,
+                                     f"page={shp_page}")
+                                break
+                            if len(all_shps) < 200:   # last page, not found
+                                break
+                        if not shipment_id:
+                            _log(onum, "DELIVER", "❌ Error", "",
+                                 f"Shipment: {shp_resp.get('message')} — no shipment found for this SO")
+                            prog.progress((idx + 1) / total)
+                            continue
+                    else:
+                        # Try nested shipmentorder object first, then top-level keys
+                        so_obj = shp_resp.get("shipmentorder") or shp_resp.get("shipment_order") or {}
+                        shipment_id = _extract_shipment_id(so_obj) or _extract_shipment_id(shp_resp)
+                        if not shipment_id:
+                            # Created OK but can't find ID in response — fetch it
+                            _log(onum, "DELIVER", "⚠️ Shipment created but ID missing", "",
+                                 f"Response keys: {list(shp_resp.keys())} — fetching from API")
+                            fallback_shps = fetch_shipments_for_salesorder(token, oid)
+                            if fallback_shps:
+                                shipment_id = _extract_shipment_id(fallback_shps[0])
+                        _log(onum, "DELIVER", "✅ Shipment Created", shipment_id or "[id unknown]")
+
+                    # New shipment is Open — must mark Shipped before Delivered
+                    if shipment_id:
+                        shp_status_resp = mark_shipment_shipped(token, shipment_id)
+                        if shp_status_resp.get("code") == 0:
+                            _log(onum, "DELIVER", "✅ Marked Shipped", shipment_id)
+                        else:
+                            _log(onum, "DELIVER", "⚠️ Ship step failed", shipment_id,
+                                 f"{shp_status_resp.get('message')} — will still try Delivered")
+
+                if not shipment_id:
+                    _log(onum, "DELIVER", "❌ Error", "", "No shipment_id — cannot deliver.")
+                    prog.progress((idx + 1) / total)
+                    continue
+
+                # ── Step 2: Mark shipment as delivered ────────────────────────
+                del_resp = mark_shipment_delivered(token, shipment_id)
+                if del_resp.get("code") == 0:
+                    _log(onum, "DELIVER", "✅ Delivered", shipment_id,
+                         f"{carrier or 'manual'} | Track: {tracking_number or '—'} | {dispatch_date}")
+                elif del_resp.get("code") in (5, 4) or "invalid url" in str(del_resp.get("message", "")).lower():
+                    # Shipment endpoint failed — fall back to marking SO as fulfilled directly
+                    fb_resp = mark_salesorder_fulfilled(token, oid)
+                    if fb_resp.get("code") == 0:
+                        _log(onum, "DELIVER", "✅ Fulfilled (via SO)", oid,
+                             "Shipment endpoint unavailable — marked SO as fulfilled directly.")
+                    else:
+                        _log(onum, "DELIVER", "❌ Error", oid,
+                             f"Both endpoints failed. Shipment: {del_resp.get('message')} | SO: {fb_resp.get('message')}")
+                else:
+                    _log(onum, "DELIVER", "❌ Error", shipment_id,
+                         f"Deliver: {del_resp.get('message')} | {del_resp}")
+
+            except Exception as row_exc:
+                _log(onum, "DELIVER", "❌ Error", "", str(row_exc))
+            prog.progress((idx + 1) / total)
+
+        prog.empty()
+        st.success("Done — check the Push Log tab for results.")
         st.rerun()
     except Exception as exc:
         st.error(str(exc))
@@ -2674,26 +2982,287 @@ def tab_labels_shipping(auth_ok: bool, dry_run: bool):
             )
 
         st.write("")
-        if st.button(
-            f"\U0001f69a Mark {len(ship_oids)} Order(s) as Shipped",
-            disabled=not auth_ok,
-            type="secondary",
-            use_container_width=True,
-        ):
-            _mark_orders_shipped(
-                ship_oids, ship_onums,
-                carrier=carrier,
-                tracking_number=tracking_number,
-                shipping_charge=float(shipping_charge),
-                dispatch_date=dispatch_date.isoformat(),
-                pkg_notes=pkg_notes,
-                dry_run=dry_run,
-            )
+        btn_col1, btn_col2 = st.columns(2)
+        with btn_col1:
+            if st.button(
+                f"🚚 Mark {len(ship_oids)} Order(s) as Shipped",
+                disabled=not auth_ok,
+                type="secondary",
+                use_container_width=True,
+                key="btn_mark_shipped",
+                help="Creates package + shipment in Zoho. Stock remains committed until delivered.",
+            ):
+                _mark_orders_shipped(
+                    ship_oids, ship_onums,
+                    carrier=carrier,
+                    tracking_number=tracking_number,
+                    shipping_charge=float(shipping_charge),
+                    dispatch_date=dispatch_date.isoformat(),
+                    pkg_notes=pkg_notes,
+                    dry_run=dry_run,
+                )
+        with btn_col2:
+            if st.button(
+                f"✅ Mark {len(ship_oids)} Order(s) as Delivered",
+                disabled=not auth_ok,
+                type="primary",
+                use_container_width=True,
+                key="btn_mark_delivered",
+                help="Creates package + shipment (if needed) then marks as DELIVERED. This releases committed stock back to available.",
+            ):
+                _mark_orders_delivered(
+                    ship_oids, ship_onums,
+                    carrier=carrier,
+                    tracking_number=tracking_number,
+                    shipping_charge=float(shipping_charge),
+                    dispatch_date=dispatch_date.isoformat(),
+                    pkg_notes=pkg_notes,
+                    dry_run=dry_run,
+                )
+        st.caption(
+            "💡 **Mark as Delivered** releases committed stock → fixes Out of Stock on website. "
+            "Use this for old orders already physically delivered."
+        )
 
 
 # ════════════════════════════════════════════════════════════════════════════════
 # MAIN
 # ════════════════════════════════════════════════════════════════════════════════
+def tab_quick_status_update(auth_ok: bool, dry_run: bool):
+    """⚡ Quick Status Update — bulk mark orders as Shipped or Delivered by date range.
+    No table preview. Fetches order list only (fast), then processes in one shot.
+    Use this to fix committed stock / Out of Stock issues quickly.
+    """
+    st.subheader("⚡ Quick Status Update")
+    st.caption(
+        "Bulk mark orders as **Shipped** or **Delivered** by date range — no table preview needed. "
+        "Fastest way to release committed stock and fix Out of Stock on the website."
+    )
+
+    st.info(
+        "**When to use:**  \n"
+        "• Website shows Out of Stock despite having physical inventory  \n"
+        "• Old unshipped orders are tying up committed stock  \n"
+        "• You want to bulk-close past orders quickly without loading a full table",
+        icon="💡",
+    )
+
+    st.divider()
+
+    # ── Quick date shortcut buttons ───────────────────────────────────────────
+    st.markdown("**Quick Select:**")
+    qb1, qb2, qb3, qb4 = st.columns(4)
+    with qb1:
+        if st.button("📅 Today", use_container_width=True, key="qsu_today"):
+            st.session_state["qsu_date_override"] = (date.today(), date.today())
+            st.rerun()
+    with qb2:
+        if st.button("📅 Yesterday", use_container_width=True, key="qsu_yesterday"):
+            st.session_state["qsu_date_override"] = (date.today() - timedelta(days=1), date.today() - timedelta(days=1))
+            st.rerun()
+    with qb3:
+        if st.button("📅 Last 7 Days", use_container_width=True, key="qsu_7days"):
+            st.session_state["qsu_date_override"] = (date.today() - timedelta(days=7), date.today())
+            st.rerun()
+    with qb4:
+        if st.button("📅 Last 30 Days", use_container_width=True, key="qsu_30days"):
+            st.session_state["qsu_date_override"] = (date.today() - timedelta(days=30), date.today())
+            st.rerun()
+
+    # ── Inputs ────────────────────────────────────────────────────────────────
+    _date_default = st.session_state.pop("qsu_date_override", None) or (date.today() - timedelta(days=30), date.today())
+    c1, c2 = st.columns([2, 1])
+    with c1:
+        raw_dates = st.date_input(
+            "Date Range",
+            value=_date_default,
+            help="Pick the range covering your old unshipped/undelivered orders.",
+            key="qsu_date_range",
+        )
+        if not raw_dates:
+            sel_dates = (date.today(), date.today())
+        elif isinstance(raw_dates, date):
+            sel_dates = (raw_dates, raw_dates)
+        elif len(raw_dates) == 1:
+            sel_dates = (raw_dates[0], raw_dates[0])
+        else:
+            sel_dates = (raw_dates[0], raw_dates[1])
+
+    with c2:
+        fetch_status = st.selectbox(
+            "Fetch Orders with Status",
+            ["All", "Confirmed", "Invoiced"],
+            index=0,
+            key="qsu_fetch_status",
+            help="Use 'All' when marking as Delivered — SO status stays 'confirmed' even after shipment is created.",
+        )
+        action = st.selectbox(
+            "Action to Apply",
+            ["Mark as Delivered", "Mark as Shipped"],
+            index=0,
+            key="qsu_action",
+            help="'Mark as Delivered' fully releases committed stock. Use this to fix Out of Stock.",
+        )
+
+    carrier = st.text_input(
+        "Carrier (optional)",
+        placeholder="Delhivery / Trackon / Manual",
+        key="qsu_carrier",
+    )
+    dispatch_date = st.date_input(
+        "Dispatch / Delivery Date",
+        value=date.today(),
+        key="qsu_dispatch_date",
+    )
+
+    st.divider()
+
+    # ── Diagnostic: fetch first page ignoring date/status ────────────────────
+    if st.button("🔬 Debug — Show Latest 5 Orders (no filter)", disabled=not auth_ok,
+                 key="qsu_debug_btn"):
+        try:
+            token = get_token()
+            _call_guard()
+            resp = requests.get(
+                f"{API_BASE}/salesorders",
+                params={"organization_id": ORG_ID, "per_page": 5, "sort_column": "date", "sort_order": "D"},
+                headers=_hdrs(token), timeout=15,
+            )
+            _tick()
+            raw = resp.json()
+            orders = raw.get("salesorders", [])
+            if orders:
+                st.info(f"Latest {len(orders)} orders from Zoho (no filter):")
+                for o in orders:
+                    st.write(f"  • {o.get('salesorder_number')} | date={o.get('date')} | status={o.get('status')}")
+            else:
+                st.warning(f"API returned 0 orders. Full response: `{raw}`")
+        except Exception as exc:
+            st.error(str(exc))
+
+    # ── Preview count before running ─────────────────────────────────────────
+    if st.button("🔍 Preview — Count Orders in Range", disabled=not auth_ok,
+                 key="qsu_preview_btn"):
+        start_d, end_d = sel_dates
+        with st.spinner(f"Counting orders ({fetch_status})…"):
+            try:
+                token   = get_token()
+                all_raw = []
+                page = 1
+                while True:
+                    _call_guard()
+                    params = {
+                        "organization_id": ORG_ID,
+                        "date_start": start_d.isoformat(),
+                        "date_end":   end_d.isoformat(),
+                        "per_page":   200,
+                        "page":       page,
+                        "sort_column": "date",
+                        "sort_order":  "A",
+                    }
+                    if fetch_status.lower() != "all":
+                        params["status"] = fetch_status.lower()
+                    resp = requests.get(f"{API_BASE}/salesorders",
+                                        params=params, headers=_hdrs(token), timeout=15)
+                    _tick()
+                    data = resp.json()
+                    _raise_if_auth_error(data, "GET /salesorders (range)")
+                    batch = data.get("salesorders", [])
+                    all_raw.extend(batch)
+                    if len(batch) < 200:   # last page
+                        break
+                    page += 1
+                st.session_state["qsu_preview_orders"] = all_raw
+                st.session_state["qsu_preview_dates"]  = sel_dates
+            except Exception as exc:
+                st.error(f"{exc}")
+
+    preview = st.session_state.get("qsu_preview_orders")
+    if preview is not None:
+        pd_dates = st.session_state.get("qsu_preview_dates", sel_dates)
+        st.success(
+            f"**{len(preview)} orders** found  ·  "
+            f"{pd_dates[0].strftime('%d %b')} – {pd_dates[1].strftime('%d %b %Y')}  ·  "
+            f"Status: {fetch_status}"
+        )
+        if preview:
+            # Show compact list
+            with st.expander("👁️ See order numbers", expanded=False):
+                st.write(", ".join(
+                    o.get("salesorder_number", o.get("salesorder_id", "?"))
+                    for o in preview[:50]
+                ) + ("…" if len(preview) > 50 else ""))
+
+    st.divider()
+
+    # ── Run ───────────────────────────────────────────────────────────────────
+    run_disabled = not auth_ok or not preview
+    confirm = st.checkbox(
+        f"✅ Confirm — apply **{action}** to all fetched orders",
+        value=False, key="qsu_confirm",
+        disabled=run_disabled,
+    )
+
+    if confirm:
+        if st.button(
+            f"⚡ Run: {action} ({len(preview or [])} orders)",
+            type="primary",
+            disabled=run_disabled,
+            use_container_width=True,
+            key="qsu_run_btn",
+        ):
+            orders     = st.session_state.get("qsu_preview_orders", [])
+            order_ids  = [o.get("salesorder_id", "") for o in orders if o.get("salesorder_id")]
+            order_nums = [
+                o.get("salesorder_number", o.get("salesorder_id", "?"))
+                for o in orders if o.get("salesorder_id")
+            ]
+            # Build lookup dict for fast path — avoids detail fetch when list has line_items
+            order_list_data = {
+                o["salesorder_id"]: o
+                for o in orders if o.get("salesorder_id")
+            }
+            dispatch_str = dispatch_date.isoformat()
+
+            if action == "Mark as Delivered":
+                _mark_orders_delivered(
+                    order_ids, order_nums,
+                    carrier=carrier,
+                    tracking_number="",
+                    shipping_charge=0.0,
+                    dispatch_date=dispatch_str,
+                    pkg_notes="Bulk status update via Quick Status Update tab",
+                    dry_run=dry_run,
+                )
+            else:
+                _mark_orders_shipped(
+                    order_ids, order_nums,
+                    carrier=carrier,
+                    tracking_number="",
+                    shipping_charge=0.0,
+                    dispatch_date=dispatch_str,
+                    pkg_notes="Bulk status update via Quick Status Update tab",
+                    dry_run=dry_run,
+                    order_list_data=order_list_data,
+                )
+            # Clear preview after run
+            st.session_state["qsu_preview_orders"] = None
+
+    elif run_disabled and not auth_ok:
+        st.warning("Configure Zoho credentials in the sidebar first.")
+    elif run_disabled:
+        st.info("Click **Preview** first to count orders, then confirm and run.")
+
+
+# ── Session state for Quick Status Update ─────────────────────────────────────
+if "qsu_preview_orders" not in st.session_state:
+    st.session_state["qsu_preview_orders"] = None
+if "qsu_preview_dates" not in st.session_state:
+    st.session_state["qsu_preview_dates"] = None
+if "qsu_date_override" not in st.session_state:
+    st.session_state["qsu_date_override"] = None
+
+
 def main():
     st.title("🏺 Maharani Inventory Tool")
     st.caption(
@@ -2710,7 +3279,7 @@ def main():
             icon="🔬",
         )
 
-    t1, t2, t3, t4, t5, t6, t7, t8 = st.tabs([
+    t1, t2, t3, t4, t5, t6, t7, t8, t9 = st.tabs([
         "📦 Standard Items",
         "🏗️ Composite Packs",
         "📮 Labels & Shipping",
@@ -2719,6 +3288,7 @@ def main():
         "👤 Customer Prefs",
         "📊 Restock Intel",
         "🖼️ WebP Converter",
+        "⚡ Quick Status Update",
     ])
 
     with t1: tab_standard_items(auth_ok=auth_ok, dry_run=dry_run)
@@ -2729,6 +3299,7 @@ def main():
     with t6: tab_customer_prefs()
     with t7: tab_restock_intelligence(auth_ok=auth_ok, dry_run=dry_run)
     with t8: tab_webp_converter()
+    with t9: tab_quick_status_update(auth_ok=auth_ok, dry_run=dry_run)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
