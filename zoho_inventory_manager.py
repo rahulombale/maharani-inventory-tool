@@ -3279,7 +3279,7 @@ def main():
             icon="🔬",
         )
 
-    t1, t2, t3, t4, t5, t6, t7, t8, t9 = st.tabs([
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 = st.tabs([
         "📦 Standard Items",
         "🏗️ Composite Packs",
         "📮 Labels & Shipping",
@@ -3289,6 +3289,7 @@ def main():
         "📊 Restock Intel",
         "🖼️ WebP Converter",
         "⚡ Quick Status Update",
+        "🤖 AI Agent",
     ])
 
     with t1: tab_standard_items(auth_ok=auth_ok, dry_run=dry_run)
@@ -3300,6 +3301,7 @@ def main():
     with t7: tab_restock_intelligence(auth_ok=auth_ok, dry_run=dry_run)
     with t8: tab_webp_converter()
     with t9: tab_quick_status_update(auth_ok=auth_ok, dry_run=dry_run)
+    with t10: tab_ai_agent(auth_ok=auth_ok, dry_run=dry_run)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4573,6 +4575,357 @@ def tab_webp_converter():
                     )
                 except Exception as e:
                     st.error(f"Batch conversion failed: {e}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# HELPER — Gemini-powered Natural Language Parser for AI Agent tab
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _gemini_configured() -> bool:
+    """True if Gemini API key is set in Streamlit secrets."""
+    try:
+        key = st.secrets.get("gemini_api_key", "").strip()
+        return bool(key and key != "YOUR_GEMINI_API_KEY_HERE")
+    except Exception:
+        return False
+
+
+def _parse_agent_prompt(prompt: str) -> dict:
+    """
+    Parse a natural language item description into structured fields.
+    Uses Gemini Flash if API key is configured, falls back to regex.
+    """
+    if _gemini_configured():
+        return _parse_with_gemini(prompt)
+    return _parse_with_regex(prompt)
+
+
+def _parse_with_gemini(prompt: str) -> dict:
+    """Use Google Gemini Flash to extract structured fields from a natural language prompt."""
+    import google.generativeai as genai
+
+    api_key = st.secrets.get("gemini_api_key", "").strip()
+    genai.configure(api_key=api_key)
+    model = genai.GenerativeModel("gemini-1.5-flash")
+
+    system_prompt = """You are a data extraction assistant for Maharani Shrungar, an imitation jewellery raw materials business in India.
+
+Extract structured fields from the user's item description and return ONLY valid JSON with these exact keys:
+- "type": "standard" or "composite" (composite = a pack/bundle of multiple base items)
+- "name": item name as a clean string (e.g. "Moti Rice 1 Line", "Kundan 5-Pack")
+- "price": selling price as a float (₹ amount)
+- "quantity": initial stock quantity as integer (0 if not mentioned)
+- "hsn": HSN code as string (default "71179090" for imitation jewellery if not mentioned)
+- "unit": unit of measure — "nos", "mtr", "kg", "g", "Box", "Set", "Line", "Bundle", "Pcs" — pick the most fitting
+- "base_item_name": for composites only, the name of the base item (e.g. "Moti Rice 1 Line"); empty string for standard
+- "pack_qty": for composites only, how many base units per pack (integer, default 5); 1 for standard
+
+Rules:
+- Prices in ₹, Rs., or plain numbers after "at"/"rate"/"price"
+- "1 line", "5 line", "5-pack", "5x", "pack of 5" → composite
+- Mixed Hindi/Marathi/English is common e.g. "moti rice ek line ₹35 mein 500 units"
+- Return ONLY the JSON object, no markdown, no explanation.
+"""
+
+    try:
+        response = model.generate_content(
+            f"{system_prompt}\n\nUser input: {prompt}"
+        )
+        raw = response.text.strip()
+        # Strip markdown code fences if present
+        if raw.startswith("```"):
+            raw = re.sub(r"^```[a-z]*\n?", "", raw)
+            raw = re.sub(r"\n?```$", "", raw)
+        parsed = json.loads(raw)
+        # Ensure all required keys exist with defaults
+        defaults = {
+            "type": "standard", "name": "", "price": 0.0,
+            "quantity": 0, "hsn": "71179090", "unit": "nos",
+            "base_item_name": "", "pack_qty": 1,
+        }
+        for k, v in defaults.items():
+            parsed.setdefault(k, v)
+        parsed["price"] = float(parsed["price"])
+        parsed["quantity"] = int(parsed["quantity"])
+        parsed["pack_qty"] = int(parsed["pack_qty"])
+        return parsed
+    except Exception as e:
+        st.warning(f"⚠️ Gemini parse failed ({e}), falling back to basic parser.")
+        return _parse_with_regex(prompt)
+
+
+def _parse_with_regex(prompt: str) -> dict:
+    """Fallback regex-based parser (used when Gemini key is not configured)."""
+    result = {
+        "type": "standard",
+        "name": "",
+        "price": 0.0,
+        "quantity": 0,
+        "hsn": "71179090",
+        "unit": "nos",
+        "base_item_name": "",
+        "pack_qty": 1,
+    }
+
+    text = prompt.strip()
+    tl = text.lower()
+
+    if re.search(r'\d+\s*[x×]\s+\w|\bpack of\b|\d+[-\s]pack\b|\bcomposite\b|\bkit\b|\bbundle\b', tl):
+        result["type"] = "composite"
+
+    for pat in [
+        r'[₹]\s*(\d+(?:\.\d+)?)',
+        r'(?:price|rate|cost|@|at)\s*[₹]?\s*(\d+(?:\.\d+)?)',
+        r'rs\.?\s*(\d+(?:\.\d+)?)',
+    ]:
+        m = re.search(pat, tl)
+        if m:
+            result["price"] = float(m.group(1))
+            break
+
+    for pat in [
+        r'(\d+)\s*(?:units?|pcs?|pieces?)',
+        r'(?:qty|quantity|stock)[:\s]+(\d+)',
+        r',\s*(\d+)\s*(?:stock|units?|pcs?)',
+    ]:
+        m = re.search(pat, tl)
+        if m:
+            result["quantity"] = int(m.group(1))
+            break
+
+    m = re.search(r'hsn\s*[:#]?\s*(\d{4,8})', tl)
+    if m:
+        result["hsn"] = m.group(1)
+
+    unit_map = [
+        (r'\bkgs?\b|\bkilos?\b|\bkilograms?\b', 'kg'),
+        (r'\bgms?\b|\bgrams?\b', 'g'),
+        (r'\bmeters?\b|\bmtrs?\b', 'mtr'),
+        (r'\bboxes?\b|\bbox\b', 'Box'),
+        (r'\bsets?\b', 'Set'),
+        (r'\blines?\b', 'Line'),
+        (r'\bbundles?\b', 'Bundle'),
+        (r'\bpcs?\b|\bpieces?\b', 'Pcs'),
+    ]
+    for pat, uval in unit_map:
+        if re.search(pat, tl):
+            result["unit"] = uval
+            break
+
+    m = re.search(r'(\d+)\s*[x×]\s+(.+?)(?:\s+at\b|\s+price\b|,|\s+[₹]|$)', text, re.IGNORECASE)
+    if m:
+        result["pack_qty"] = int(m.group(1))
+        result["base_item_name"] = m.group(2).strip()
+        result["type"] = "composite"
+    else:
+        m = re.search(r'(\d+)[- ]pack(?:\s+of)?\s+(.+?)(?:\s+at\b|\s+price\b|,|\s+[₹]|$)', text, re.IGNORECASE)
+        if m:
+            result["pack_qty"] = int(m.group(1))
+            result["base_item_name"] = m.group(2).strip()
+            result["type"] = "composite"
+
+    name_text = re.sub(r'^(?:add|create|new item[:\s]*|new[:\s]*|insert|make|put)\s+', '', text, flags=re.IGNORECASE)
+    name_text = re.sub(r'\b(?:standard item|composite item|composite pack|standard|composite)\b', '', name_text, flags=re.IGNORECASE)
+    name_part = re.split(r'\s+(?:at|price|rate|@)\s+|\s*[₹]\s*\d|,\s*\d+\s*(?:units?|pcs?|stock)', name_text, flags=re.IGNORECASE)[0]
+    result["name"] = name_part.strip().strip(',').strip()
+
+    return result
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 10 — AI AGENT
+# ══════════════════════════════════════════════════════════════════════════════
+
+def tab_ai_agent(auth_ok: bool, dry_run: bool):
+    st.subheader("🤖 AI Agent — Add Items by Prompt")
+
+    if _gemini_configured():
+        st.success("✨ **Gemini AI active** — type naturally in English, Hindi, or Marathi!")
+    else:
+        st.info(
+            "ℹ️ Gemini AI not configured — using basic parser. "
+            "Add `gemini_api_key` to Streamlit Secrets to enable smart parsing."
+        )
+
+    with st.expander("💡 Example prompts", expanded=False):
+        st.markdown("""
+**Standard Item (English):**
+- `Moti 1 Line, price 35, qty 500`
+- `Add Kundan Stone 3mm at ₹120, 1000 pcs`
+- `Gear Wire 0.5mm, rate 180, qty 300, unit mtr`
+
+**Standard Item (Hinglish/Marathi):**
+- `Moti rice ek line ₹35 mein 500 units daalo`
+- `Kundan 3mm add karo, rate 120, 1000 pcs`
+
+**Composite Pack:**
+- `5x Moti-1-Line at ₹150`
+- `Create 10-pack of Kundan Stone 3mm, price 1100`
+- `Moti 5-pack banao, base Moti 1 Line, ₹150`
+        """)
+
+    # ── Prompt input ──────────────────────────────────────────────────────────
+    prompt = st.text_area(
+        "Your prompt:",
+        placeholder="e.g. Add Moti 1 Line, price 35, qty 500 units",
+        height=80,
+        key="agent_prompt_input",
+    )
+
+    col_parse, col_clear = st.columns([1, 5])
+    with col_parse:
+        parse_clicked = st.button("🔍 Parse", key="agent_parse_btn", type="primary")
+    with col_clear:
+        if st.button("🗑️ Clear", key="agent_clear_btn"):
+            for k in ["agent_parsed", "agent_search_results", "agent_selected_base"]:
+                st.session_state.pop(k, None)
+            st.rerun()
+
+    if parse_clicked and prompt.strip():
+        st.session_state["agent_parsed"] = _parse_agent_prompt(prompt.strip())
+        st.session_state.pop("agent_search_results", None)
+        st.session_state.pop("agent_selected_base", None)
+
+    # ── Preview & edit ────────────────────────────────────────────────────────
+    if "agent_parsed" not in st.session_state:
+        return
+
+    parsed = st.session_state["agent_parsed"]
+    st.divider()
+    st.markdown("**✏️ Preview — edit before creating:**")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        item_type = st.selectbox(
+            "Item Type",
+            ["Standard", "Composite"],
+            index=0 if parsed["type"] == "standard" else 1,
+            key="agent_item_type",
+        )
+        item_name = st.text_input("Item Name *", value=parsed["name"], key="agent_name")
+        price = st.number_input("Selling Price (₹) *", value=float(parsed["price"]), min_value=0.0, step=0.5, key="agent_price")
+
+    with col2:
+        hsn  = st.text_input("HSN Code", value=parsed["hsn"], key="agent_hsn")
+        unit = st.text_input("Unit", value=parsed["unit"], key="agent_unit")
+        if item_type == "Standard":
+            qty = st.number_input("Initial Stock (qty)", value=int(parsed["quantity"]), min_value=0, key="agent_qty")
+
+    # ── Composite extra fields ────────────────────────────────────────────────
+    base_item_id = ""
+    if item_type == "Composite":
+        st.markdown("**📦 Composite Pack Details:**")
+        c3, c4 = st.columns(2)
+        with c3:
+            pack_qty = st.number_input("Qty of base item in this pack", value=int(parsed["pack_qty"] or 1), min_value=1, key="agent_pack_qty")
+        with c4:
+            base_search = st.text_input(
+                "Search base item in Zoho",
+                value=parsed["base_item_name"],
+                key="agent_base_search",
+                placeholder="e.g. Moti-1-Line",
+            )
+
+        if st.button("🔎 Search Base Item", key="agent_search_base", disabled=not auth_ok):
+            if base_search.strip() and len(base_search.strip()) >= 2:
+                try:
+                    tok = _get_token()
+                    _call_guard()
+                    r = requests.get(
+                        f"{API_BASE}/items",
+                        params={"organization_id": ORG_ID, "search_text": base_search.strip(), "per_page": 10, "filter_by": "Status.Active"},
+                        headers=_hdrs(tok), timeout=15,
+                    )
+                    _tick()
+                    results = r.json().get("items", [])
+                    st.session_state["agent_search_results"] = results
+                    if not results:
+                        st.warning("No items found. Try a different search term.")
+                except Exception as e:
+                    st.error(f"Search failed: {e}")
+            else:
+                st.warning("Enter at least 2 characters to search.")
+
+        results = st.session_state.get("agent_search_results", [])
+        if results:
+            options = {f"{r['name']} (SKU: {r.get('sku','—')})": r["item_id"] for r in results}
+            selected_label = st.selectbox("Select base item:", list(options.keys()), key="agent_base_select")
+            base_item_id = options[selected_label]
+            st.success(f"✅ Base item ID: `{base_item_id}`")
+
+    # ── Create button ─────────────────────────────────────────────────────────
+    st.divider()
+    if not auth_ok:
+        st.warning("⚠️ Connect Zoho credentials in the sidebar to enable creation.")
+        return
+
+    if st.button("✅ Create Item in Zoho", type="primary", key="agent_create_btn", disabled=not auth_ok):
+        if not item_name.strip():
+            st.error("Item name is required.")
+            return
+        if price <= 0:
+            st.error("Price must be greater than 0.")
+            return
+
+        try:
+            tok = _get_token()
+
+            if item_type == "Standard":
+                payload = {
+                    "name": item_name.strip(),
+                    "rate": price,
+                    "unit": unit,
+                    "hsn_or_sac": hsn,
+                    "product_type": "goods",
+                    "item_type": "inventory",
+                    "account_id": "",
+                    "purchase_rate": price,
+                    "initial_stock": qty,
+                    "initial_stock_rate": price,
+                }
+                if dry_run:
+                    st.info(f"🔬 Dry Run — would POST /items with: `{item_name}` ₹{price} qty={qty}")
+                else:
+                    resp = create_item(tok, payload)
+                    if resp.get("code") == 0:
+                        created = resp.get("item", {})
+                        st.success(f"✅ Created **{created.get('name')}** (ID: `{created.get('item_id')}`) in Zoho Inventory!")
+                        st.session_state.pop("agent_parsed", None)
+                    else:
+                        st.error(f"❌ Zoho error: {resp.get('message', 'Unknown error')}")
+
+            else:  # Composite
+                if not base_item_id:
+                    st.error("Search and select a base item first.")
+                    return
+                payload = {
+                    "name": item_name.strip(),
+                    "rate": price,
+                    "unit": unit,
+                    "hsn_or_sac": hsn,
+                    "product_type": "goods",
+                    "is_combo_product": True,
+                    "composite_item_components": [
+                        {
+                            "item_id": base_item_id,
+                            "quantity": pack_qty,
+                        }
+                    ],
+                }
+                if dry_run:
+                    st.info(f"🔬 Dry Run — would POST /compositeitems: `{item_name}` ₹{price}, {pack_qty}x base `{base_item_id}`")
+                else:
+                    resp = create_composite(tok, payload)
+                    if resp.get("code") == 0:
+                        created = resp.get("composite_item", {})
+                        st.success(f"✅ Created composite **{created.get('name')}** (ID: `{created.get('composite_item_id')}`) in Zoho Inventory!")
+                        st.session_state.pop("agent_parsed", None)
+                        st.session_state.pop("agent_search_results", None)
+                    else:
+                        st.error(f"❌ Zoho error: {resp.get('message', 'Unknown error')}")
+
+        except Exception as e:
+            st.error(f"Error: {e}")
 
 
 if __name__ == "__main__":
