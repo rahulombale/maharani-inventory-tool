@@ -4578,8 +4578,26 @@ def tab_webp_converter():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# HELPER — Gemini-powered Natural Language Parser for AI Agent tab
+# AI AGENT CHATBOT — Gemini-powered conversational item creator
 # ══════════════════════════════════════════════════════════════════════════════
+
+# ── Chat state constants ──────────────────────────────────────────────────────
+_AC_IDLE          = "idle"
+_AC_CONFIRM_BASE  = "confirm_base"
+_AC_EDIT          = "edit"
+_AC_ATTR_MODE     = "attr_mode"
+_AC_ATTR_PRICE    = "attr_price"
+_AC_ATTR_PRICE_N  = "attr_price_n"
+_AC_STOCK         = "stock"
+_AC_CUSTOM_N      = "custom_n"
+_AC_COMP_COVER    = "comp_cover"
+_AC_COMP_PRICE_N  = "comp_price_n"
+_AC_CONFIRM       = "confirm"
+_AC_CHECK_DUPES   = "check_dupes"
+_AC_HANDLE_DUPES  = "handle_dupes"
+_AC_CREATING      = "creating"
+_AC_DONE          = "done"
+
 
 def _gemini_configured() -> bool:
     """True if Gemini API key is set in Streamlit secrets."""
@@ -4590,342 +4608,935 @@ def _gemini_configured() -> bool:
         return False
 
 
-def _parse_agent_prompt(prompt: str) -> dict:
-    """
-    Parse a natural language item description into structured fields.
-    Uses Gemini Flash if API key is configured, falls back to regex.
-    """
-    if _gemini_configured():
-        return _parse_with_gemini(prompt)
-    return _parse_with_regex(prompt)
-
-
-def _parse_with_gemini(prompt: str) -> dict:
-    """Use Google Gemini Flash to extract structured fields from a natural language prompt."""
+def _ac_gemini_extract(prompt: str) -> dict:
+    """Use Gemini Flash to extract structured item data from a natural language prompt."""
     import google.generativeai as genai
-
-    api_key = st.secrets.get("gemini_api_key", "").strip()
-    genai.configure(api_key=api_key)
+    genai.configure(api_key=st.secrets["gemini_api_key"].strip())
     model = genai.GenerativeModel("gemini-1.5-flash")
 
-    system_prompt = """You are a data extraction assistant for Maharani Shrungar, an imitation jewellery raw materials business in India.
-
-Extract structured fields from the user's item description and return ONLY valid JSON with these exact keys:
-- "type": "standard" or "composite" (composite = a pack/bundle of multiple base items)
-- "name": item name as a clean string (e.g. "Moti Rice 1 Line", "Kundan 5-Pack")
-- "price": selling price as a float (₹ amount)
-- "quantity": initial stock quantity as integer (0 if not mentioned)
-- "hsn": HSN code as string (default "71179090" for imitation jewellery if not mentioned)
-- "unit": unit of measure — "nos", "mtr", "kg", "g", "Box", "Set", "Line", "Bundle", "Pcs" — pick the most fitting
-- "base_item_name": for composites only, the name of the base item (e.g. "Moti Rice 1 Line"); empty string for standard
-- "pack_qty": for composites only, how many base units per pack (integer, default 5); 1 for standard
+    sys_p = r"""You extract inventory item data for Maharani Shrungar (imitation jewellery raw materials, Pune, India).
+Return ONLY valid JSON (no markdown, no explanation):
+{
+  "base_name": "item name without color/attribute/variant",
+  "attributes": ["Purple", "Black"],
+  "sell_price": 480.0,
+  "purchase_price": 250.0,
+  "unit": "nos",
+  "hsn": "71179090",
+  "initial_stock": 0,
+  "has_composites": true,
+  "grouping_type": "count",
+  "grouping_values": ["Pack of 6", "Pack of 12"],
+  "grouping_unit": "",
+  "ambiguous_units": []
+}
 
 Rules:
-- Prices in ₹, Rs., or plain numbers after "at"/"rate"/"price"
-- "1 line", "5 line", "5-pack", "5x", "pack of 5" → composite
-- Mixed Hindi/Marathi/English is common e.g. "moti rice ek line ₹35 mein 500 units"
-- Return ONLY the JSON object, no markdown, no explanation.
-"""
+- base_name: strip colors/attributes. "Saraswati Pendent Purple Black" → "Saraswati Pendent", attributes=["Purple","Black"]
+- sell_price / purchase_price: 0.0 if not mentioned
+- unit: "nos" for beads/pendants/stones, "mtr"/"feet" for wire/thread, "g"/"kg" for weight-sold items
+- hsn: default "71179090" (imitation jewellery); "50592900" for wire, "70181090" for glass beads
+- has_composites: true if any packing/grouping mentioned
+- grouping_type: "count" (pack of N / N-pack), "weight" (gm/kg), "length" (feet/mtr/cm), "custom" (dozen/roll/bundle/thaan), "none"
+- grouping_values: normalized names e.g. "Pack of 6", "Pack of 12", "50gm", "100gm", "1kg", "5 feet", "50 feet"
+- grouping_unit: "" for count, "gm" for weight, "feet"/"mtr" for length, unit name for custom
+- ambiguous_units: custom unit names needing quantity clarification (dozen, roll, bundle, thaan, etc.)
+- Hinglish common: "pack 6 mein dono color ke liye" = pack of 6 for all colors"""
 
     try:
-        response = model.generate_content(
-            f"{system_prompt}\n\nUser input: {prompt}"
-        )
-        raw = response.text.strip()
-        # Strip markdown code fences if present
-        if raw.startswith("```"):
-            raw = re.sub(r"^```[a-z]*\n?", "", raw)
-            raw = re.sub(r"\n?```$", "", raw)
-        parsed = json.loads(raw)
-        # Ensure all required keys exist with defaults
-        defaults = {
-            "type": "standard", "name": "", "price": 0.0,
-            "quantity": 0, "hsn": "71179090", "unit": "nos",
-            "base_item_name": "", "pack_qty": 1,
-        }
-        for k, v in defaults.items():
-            parsed.setdefault(k, v)
-        parsed["price"] = float(parsed["price"])
-        parsed["quantity"] = int(parsed["quantity"])
-        parsed["pack_qty"] = int(parsed["pack_qty"])
-        return parsed
+        r = model.generate_content(f"{sys_p}\n\nInput: {prompt}")
+        raw = re.sub(r"^```[a-z]*\n?", "", r.text.strip())
+        raw = re.sub(r"\n?```$", "", raw)
+        d = json.loads(raw)
+        for k, v in {
+            "base_name": "", "attributes": [], "sell_price": 0.0,
+            "purchase_price": 0.0, "unit": "nos", "hsn": "71179090",
+            "initial_stock": 0, "has_composites": False,
+            "grouping_type": "none", "grouping_values": [],
+            "grouping_unit": "", "ambiguous_units": [],
+        }.items():
+            d.setdefault(k, v)
+        d["sell_price"]     = float(d["sell_price"])
+        d["purchase_price"] = float(d["purchase_price"])
+        d["initial_stock"]  = int(d["initial_stock"])
+        return d
     except Exception as e:
-        st.warning(f"⚠️ Gemini parse failed ({e}), falling back to basic parser.")
-        return _parse_with_regex(prompt)
+        return {"error": str(e)}
 
 
-def _parse_with_regex(prompt: str) -> dict:
-    """Fallback regex-based parser (used when Gemini key is not configured)."""
-    result = {
-        "type": "standard",
-        "name": "",
-        "price": 0.0,
-        "quantity": 0,
-        "hsn": "71179090",
-        "unit": "nos",
-        "base_item_name": "",
-        "pack_qty": 1,
-    }
+def _ac_build_pack_defs(d: dict):
+    """
+    Build d['pack_defs'] from grouping_values.
+    For weight/length, also appends the first denomination to d['base_name'].
+    """
+    gtype       = d.get("grouping_type", "none")
+    gvalues     = d.get("grouping_values", [])
+    custom_qtys = d.get("custom_unit_qtys", {})
 
-    text = prompt.strip()
-    tl = text.lower()
+    if not gvalues or gtype == "none":
+        d["pack_defs"] = []
+        return
 
-    if re.search(r'\d+\s*[x×]\s+\w|\bpack of\b|\d+[-\s]pack\b|\bcomposite\b|\bkit\b|\bbundle\b', tl):
-        result["type"] = "composite"
+    pack_defs = []
 
-    for pat in [
-        r'[₹]\s*(\d+(?:\.\d+)?)',
-        r'(?:price|rate|cost|@|at)\s*[₹]?\s*(\d+(?:\.\d+)?)',
-        r'rs\.?\s*(\d+(?:\.\d+)?)',
-    ]:
-        m = re.search(pat, tl)
-        if m:
-            result["price"] = float(m.group(1))
-            break
+    if gtype == "count":
+        for label in gvalues:
+            nums = re.findall(r"\d+", label)
+            qty  = int(nums[0]) if nums else 1
+            pack_defs.append({"label": label, "qty": qty, "sell": 0.0, "purchase": 0.0})
 
-    for pat in [
-        r'(\d+)\s*(?:units?|pcs?|pieces?)',
-        r'(?:qty|quantity|stock)[:\s]+(\d+)',
-        r',\s*(\d+)\s*(?:stock|units?|pcs?)',
-    ]:
-        m = re.search(pat, tl)
-        if m:
-            result["quantity"] = int(m.group(1))
-            break
+    elif gtype in ("weight", "length"):
+        if not gvalues:
+            d["pack_defs"] = []
+            return
+        first         = gvalues[0]
+        first_num_m   = re.findall(r"[\d.]+", first)
+        first_val     = float(first_num_m[0]) if first_num_m else 1.0
+        if gtype == "weight" and "kg" in first.lower():
+            first_val = first_val * 1000
+        elif gtype == "length" and "km" in first.lower():
+            first_val = first_val * 1000
+        # Append first denomination to base_name
+        d["base_name"] = f"{d['base_name']} {first}".strip()
+        # Remaining values become composites
+        for label in gvalues[1:]:
+            nums = re.findall(r"[\d.]+", label)
+            val  = float(nums[0]) if nums else 1.0
+            if gtype == "weight" and "kg" in label.lower():
+                val = val * 1000
+            elif gtype == "length" and "km" in label.lower():
+                val = val * 1000
+            qty = max(1, round(val / first_val))
+            pack_defs.append({"label": label, "qty": qty, "sell": 0.0, "purchase": 0.0})
 
-    m = re.search(r'hsn\s*[:#]?\s*(\d{4,8})', tl)
-    if m:
-        result["hsn"] = m.group(1)
+    elif gtype == "custom":
+        for label in gvalues:
+            nums       = re.findall(r"\d+", label)
+            multiplier = int(nums[0]) if nums else 1
+            unit_match = next(
+                (u for u in custom_qtys if u.lower() in label.lower()), None
+            )
+            base_qty = custom_qtys.get(unit_match, 1) if unit_match else 1
+            qty = multiplier * base_qty
+            pack_defs.append({"label": label, "qty": qty, "sell": 0.0, "purchase": 0.0})
 
-    unit_map = [
-        (r'\bkgs?\b|\bkilos?\b|\bkilograms?\b', 'kg'),
-        (r'\bgms?\b|\bgrams?\b', 'g'),
-        (r'\bmeters?\b|\bmtrs?\b', 'mtr'),
-        (r'\bboxes?\b|\bbox\b', 'Box'),
-        (r'\bsets?\b', 'Set'),
-        (r'\blines?\b', 'Line'),
-        (r'\bbundles?\b', 'Bundle'),
-        (r'\bpcs?\b|\bpieces?\b', 'Pcs'),
-    ]
-    for pat, uval in unit_map:
-        if re.search(pat, tl):
-            result["unit"] = uval
-            break
+    d["pack_defs"] = pack_defs
 
-    m = re.search(r'(\d+)\s*[x×]\s+(.+?)(?:\s+at\b|\s+price\b|,|\s+[₹]|$)', text, re.IGNORECASE)
-    if m:
-        result["pack_qty"] = int(m.group(1))
-        result["base_item_name"] = m.group(2).strip()
-        result["type"] = "composite"
+
+def _ac_base_item_names(d: dict) -> list:
+    """Return all base item names based on collected data."""
+    base  = d.get("base_name", "")
+    attrs = d.get("attributes", [])
+    if attrs and d.get("attribute_handling") == "separate":
+        return [f"{base} {a}".strip() for a in attrs]
+    return [base]
+
+
+def _ac_composite_defs(d: dict) -> list:
+    """Return (comp_name, base_name, qty) tuples for all composites to create."""
+    out   = []
+    bases = _ac_base_item_names(d)
+    packs = d.get("pack_defs", [])
+    cover = d.get("composite_coverage", "all")
+    for base in bases:
+        if cover != "all" and base not in cover:
+            continue
+        for pk in packs:
+            out.append((f"{base} {pk['label']}".strip(), base, pk["qty"]))
+    return out
+
+
+def _ac_validate_plan(d: dict) -> list:
+    """Return list of blocking error strings for the current plan."""
+    errors = []
+    if not d.get("base_name"):
+        errors.append("Item name is missing.")
+    attrs  = d.get("attributes", [])
+    prices = d.get("attr_prices", {})
+    if attrs and d.get("attribute_handling") == "separate":
+        for a in attrs:
+            px   = prices.get(a, prices.get("default", {}))
+            sell = float(px.get("sell", 0))
+            buy  = float(px.get("purchase", 0))
+            if sell == 0:
+                errors.append(f"Sell price for '{a}' is ₹0.")
+            elif buy > sell:
+                errors.append(f"Purchase (₹{buy}) > sell (₹{sell}) for '{a}'.")
     else:
-        m = re.search(r'(\d+)[- ]pack(?:\s+of)?\s+(.+?)(?:\s+at\b|\s+price\b|,|\s+[₹]|$)', text, re.IGNORECASE)
-        if m:
-            result["pack_qty"] = int(m.group(1))
-            result["base_item_name"] = m.group(2).strip()
-            result["type"] = "composite"
+        sell = float(d.get("sell_price", 0))
+        buy  = float(d.get("purchase_price", 0))
+        if sell == 0:
+            errors.append("Sell price is ₹0.")
+        elif buy > sell:
+            errors.append(f"Purchase price (₹{buy}) > sell price (₹{sell}).")
+    hsn = str(d.get("hsn", ""))
+    if hsn and not re.match(r"^\d{4,8}$", hsn):
+        errors.append(f"HSN '{hsn}' must be 4–8 digits.")
+    for pk in d.get("pack_defs", []):
+        if float(pk.get("sell", 0)) == 0:
+            errors.append(f"Sell price for '{pk['label']}' is ₹0.")
+    return errors
 
-    name_text = re.sub(r'^(?:add|create|new item[:\s]*|new[:\s]*|insert|make|put)\s+', '', text, flags=re.IGNORECASE)
-    name_text = re.sub(r'\b(?:standard item|composite item|composite pack|standard|composite)\b', '', name_text, flags=re.IGNORECASE)
-    name_part = re.split(r'\s+(?:at|price|rate|@)\s+|\s*[₹]\s*\d|,\s*\d+\s*(?:units?|pcs?|stock)', name_text, flags=re.IGNORECASE)[0]
-    result["name"] = name_part.strip().strip(',').strip()
 
-    return result
+def _ac_format_plan(d: dict) -> str:
+    """Format the full plan summary as markdown text."""
+    lines  = ["📋 **Full Creation Plan:**\n"]
+    attrs  = d.get("attributes", [])
+    prices = d.get("attr_prices", {})
+    gtype  = d.get("grouping_type", "none")
+
+    lines.append("**Base items:**")
+    for name in _ac_base_item_names(d):
+        base = d.get("base_name", "")
+        attr = name[len(base):].strip() if name.startswith(base) else ""
+        px   = prices.get(attr) or prices.get("default") or {
+            "sell": d.get("sell_price", 0), "purchase": d.get("purchase_price", 0)
+        }
+        s_txt = f"sell ₹{px.get('sell',0)}, buy ₹{px.get('purchase',0)}"
+        line  = f"  • **{name}** — {s_txt}, stock {d.get('initial_stock',0)}, reorder {d.get('reorder_point',48)}"
+        if d.get("vendor"):
+            line += f", vendor: {d['vendor']}"
+        lines.append(line)
+
+    if d.get("pack_defs"):
+        lines.append("\n**Composites:**")
+        for comp_name, base_name, qty in _ac_composite_defs(d):
+            pk_label = comp_name[len(base_name):].strip()
+            pk       = next((p for p in d["pack_defs"] if p["label"] == pk_label), {})
+            if gtype in ("weight", "length"):
+                s_txt = f"{qty}× base ({pk_label}), sell ₹{pk.get('sell',0)}, buy ₹{pk.get('purchase',0)}"
+            else:
+                s_txt = f"{qty}× {base_name}, sell ₹{pk.get('sell',0)}, buy ₹{pk.get('purchase',0)}"
+            lines.append(f"  • **{comp_name}** — {s_txt}")
+
+    total = len(_ac_base_item_names(d)) + len(_ac_composite_defs(d))
+    lines.append(f"\n**Total items to create: {total}**")
+
+    errors = _ac_validate_plan(d)
+    if errors:
+        lines.append("\n⚠️ **Issues to fix before creating:**")
+        for e in errors:
+            lines.append(f"  ❌ {e}")
+
+    return "\n".join(lines)
+
+
+def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> list:
+    """Create all items in Zoho. Base items first, then composites. Returns list of result dicts."""
+    results  = []
+    id_map   = {}
+    prices   = d.get("attr_prices", {})
+    base_str = d.get("base_name", "")
+
+    # ── STEP 1: Base items ───────────────────────────────────────────────────
+    for name in _ac_base_item_names(d):
+        attr = name[len(base_str):].strip() if name.startswith(base_str) else ""
+        px   = prices.get(attr) or prices.get("default") or {
+            "sell": d.get("sell_price", 0), "purchase": d.get("purchase_price", 0)
+        }
+        sell = float(px.get("sell", 0))
+        buy  = float(px.get("purchase", 0))
+
+        payload = {
+            "name":               name,
+            "rate":               sell,
+            "purchase_rate":      buy,
+            "unit":               d.get("unit", "nos"),
+            "hsn_or_sac":         d.get("hsn", "71179090"),
+            "product_type":       "goods",
+            "item_type":          "inventory",
+            "initial_stock":      d.get("initial_stock", 0),
+            "initial_stock_rate": sell,
+            "reorder_level":      d.get("reorder_point", 48),
+        }
+
+        if dry_run:
+            results.append({"name": name, "status": "🔬 Dry run", "item_id": ""})
+            id_map[name] = "DRY"
+            continue
+
+        try:
+            existing_id, _ = find_item(token, name)
+            if existing_id:
+                if name in overwrite_names:
+                    r = update_item(token, existing_id, payload)
+                    if r.get("code") == 0:
+                        id_map[name] = existing_id
+                        results.append({"name": name, "status": "♻️ Updated", "item_id": existing_id})
+                    else:
+                        results.append({"name": name, "status": f"❌ {r.get('message','Error')}", "item_id": ""})
+                else:
+                    id_map[name] = existing_id
+                    results.append({"name": name, "status": "⏭️ Skipped (exists)", "item_id": existing_id})
+            else:
+                r = create_item(token, payload)
+                if r.get("code") == 0:
+                    new_id = r.get("item", {}).get("item_id", "")
+                    id_map[name] = new_id
+                    results.append({"name": name, "status": "✅ Created", "item_id": new_id})
+                else:
+                    results.append({"name": name, "status": f"❌ {r.get('message','Error')}", "item_id": ""})
+            time.sleep(0.3)
+        except Exception as e:
+            results.append({"name": name, "status": f"❌ {e}", "item_id": ""})
+
+    # ── STEP 2: Composite items ──────────────────────────────────────────────
+    for comp_name, base_name, qty in _ac_composite_defs(d):
+        pk_label = comp_name[len(base_name):].strip()
+        pk       = next((p for p in d.get("pack_defs", []) if p["label"] == pk_label), {})
+        sell     = float(pk.get("sell", 0))
+        buy      = float(pk.get("purchase", round(sell * 0.6, 2)))
+
+        base_id = id_map.get(base_name)
+        if not base_id:
+            results.append({
+                "name":    comp_name,
+                "status":  f"❌ Base item '{base_name}' not created — skipping composite",
+                "item_id": "",
+            })
+            continue
+
+        payload = {
+            "name":            comp_name,
+            "rate":            sell,
+            "purchase_rate":   buy,
+            "unit":            d.get("unit", "nos"),
+            "hsn_or_sac":      d.get("hsn", "71179090"),
+            "product_type":    "goods",
+            "is_combo_product": True,
+            "composite_item_components": [{"item_id": base_id, "quantity": qty}],
+        }
+
+        if dry_run:
+            results.append({"name": comp_name, "status": "🔬 Dry run", "item_id": ""})
+            continue
+
+        try:
+            existing_id, _ = find_composite(token, comp_name)
+            if existing_id and comp_name not in overwrite_names:
+                results.append({"name": comp_name, "status": "⏭️ Skipped (exists)", "item_id": existing_id})
+                continue
+            if existing_id and comp_name in overwrite_names:
+                r = update_composite(token, existing_id, payload)
+            else:
+                r = create_composite(token, payload)
+
+            if r.get("code") == 0:
+                ci     = r.get("composite_item") or r.get("item") or {}
+                new_id = ci.get("composite_item_id") or ci.get("item_id", "")
+                results.append({"name": comp_name, "status": f"✅ Created ({qty}× base)", "item_id": new_id})
+            else:
+                results.append({"name": comp_name, "status": f"❌ {r.get('message','Error')}", "item_id": ""})
+            time.sleep(0.3)
+        except Exception as e:
+            results.append({"name": comp_name, "status": f"❌ {e}", "item_id": ""})
+
+    return results
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 10 — AI AGENT
+# TAB 10 — AI AGENT CHATBOT
 # ══════════════════════════════════════════════════════════════════════════════
 
 def tab_ai_agent(auth_ok: bool, dry_run: bool):
-    st.subheader("🤖 AI Agent — Add Items by Prompt")
+    """AI Agent Chatbot — Gemini-powered conversational item creator."""
 
+    # ── Init session state ────────────────────────────────────────────────────
+    for k, v in {
+        "ac_state":        _AC_IDLE,
+        "ac_history":      [],
+        "ac_data":         {},
+        "ac_pack_queue":   [],
+        "ac_attr_queue":   [],
+        "ac_custom_queue": [],
+        "ac_dupes":        [],
+        "ac_overwrite":    set(),
+    }.items():
+        st.session_state.setdefault(k, v)
+
+    # ── Header ────────────────────────────────────────────────────────────────
+    st.subheader("🤖 AI Agent — Add Items by Conversation")
     if _gemini_configured():
-        st.success("✨ **Gemini AI active** — type naturally in English, Hindi, or Marathi!")
+        st.caption("✨ Gemini AI active — describe items in English, Hindi, or Marathi")
     else:
-        st.info(
-            "ℹ️ Gemini AI not configured — using basic parser. "
-            "Add `gemini_api_key` to Streamlit Secrets to enable smart parsing."
-        )
+        st.warning("⚠️ Gemini not configured. Add `gemini_api_key` to Streamlit Secrets.")
+        return
 
-    with st.expander("💡 Example prompts", expanded=False):
-        st.markdown("""
-**Standard Item (English):**
-- `Moti 1 Line, price 35, qty 500`
-- `Add Kundan Stone 3mm at ₹120, 1000 pcs`
-- `Gear Wire 0.5mm, rate 180, qty 300, unit mtr`
+    if not auth_ok:
+        st.warning("⚠️ Zoho not connected. Configure credentials in the sidebar.")
 
-**Standard Item (Hinglish/Marathi):**
-- `Moti rice ek line ₹35 mein 500 units daalo`
-- `Kundan 3mm add karo, rate 120, 1000 pcs`
-
-**Composite Pack:**
-- `5x Moti-1-Line at ₹150`
-- `Create 10-pack of Kundan Stone 3mm, price 1100`
-- `Moti 5-pack banao, base Moti 1 Line, ₹150`
-        """)
-
-    # ── Prompt input ──────────────────────────────────────────────────────────
-    prompt = st.text_area(
-        "Your prompt:",
-        placeholder="e.g. Add Moti 1 Line, price 35, qty 500 units",
-        height=80,
-        key="agent_prompt_input",
-    )
-
-    col_parse, col_clear = st.columns([1, 5])
-    with col_parse:
-        parse_clicked = st.button("🔍 Parse", key="agent_parse_btn", type="primary")
-    with col_clear:
-        if st.button("🗑️ Clear", key="agent_clear_btn"):
-            for k in ["agent_parsed", "agent_search_results", "agent_selected_base"]:
+    col_reset, col_info = st.columns([1, 5])
+    with col_reset:
+        if st.button("🔄 Start over", key="ac_reset_btn"):
+            for k in ["ac_state", "ac_history", "ac_data", "ac_pack_queue",
+                      "ac_attr_queue", "ac_custom_queue", "ac_dupes", "ac_overwrite"]:
                 st.session_state.pop(k, None)
             st.rerun()
+    with col_info:
+        with st.expander("💡 Example prompts", expanded=False):
+            st.markdown("""
+- `Saraswati Pendent purple aur black dono color ke liye, sell ₹480, purchase ₹250, pack of 6 aur pack of 12 bhi chahiye`
+- `Add Glass Moti White, ₹60 sell, groups: 10gm 50gm 100gm 1kg`
+- `Gear Wire 0.5mm, rate 180, groups 5 feet 50 feet 100 feet, unit feet`
+- `Kundan 3mm, ₹120 sell ₹80 purchase, pack of 6 and pack of 12`
+            """)
 
-    if parse_clicked and prompt.strip():
-        st.session_state["agent_parsed"] = _parse_agent_prompt(prompt.strip())
-        st.session_state.pop("agent_search_results", None)
-        st.session_state.pop("agent_selected_base", None)
-
-    # ── Preview & edit ────────────────────────────────────────────────────────
-    if "agent_parsed" not in st.session_state:
-        return
-
-    parsed = st.session_state["agent_parsed"]
     st.divider()
-    st.markdown("**✏️ Preview — edit before creating:**")
 
-    col1, col2 = st.columns(2)
-    with col1:
-        item_type = st.selectbox(
-            "Item Type",
-            ["Standard", "Composite"],
-            index=0 if parsed["type"] == "standard" else 1,
-            key="agent_item_type",
-        )
-        item_name = st.text_input("Item Name *", value=parsed["name"], key="agent_name")
-        price = st.number_input("Selling Price (₹) *", value=float(parsed["price"]), min_value=0.0, step=0.5, key="agent_price")
+    # ── Render chat history ───────────────────────────────────────────────────
+    for msg in st.session_state["ac_history"]:
+        with st.chat_message("user" if msg["role"] == "user" else "assistant"):
+            st.markdown(msg["text"])
 
-    with col2:
-        hsn  = st.text_input("HSN Code", value=parsed["hsn"], key="agent_hsn")
-        unit = st.text_input("Unit", value=parsed["unit"], key="agent_unit")
-        if item_type == "Standard":
-            qty = st.number_input("Initial Stock (qty)", value=int(parsed["quantity"]), min_value=0, key="agent_qty")
+    # ── Helpers to append + immediately render messages ───────────────────────
+    def bot(text: str):
+        st.session_state["ac_history"].append({"role": "bot", "text": text})
+        with st.chat_message("assistant"):
+            st.markdown(text)
 
-    # ── Composite extra fields ────────────────────────────────────────────────
-    base_item_id = ""
-    if item_type == "Composite":
-        st.markdown("**📦 Composite Pack Details:**")
-        c3, c4 = st.columns(2)
-        with c3:
-            pack_qty = st.number_input("Qty of base item in this pack", value=int(parsed["pack_qty"] or 1), min_value=1, key="agent_pack_qty")
-        with c4:
-            base_search = st.text_input(
-                "Search base item in Zoho",
-                value=parsed["base_item_name"],
-                key="agent_base_search",
-                placeholder="e.g. Moti-1-Line",
+    def usr(text: str):
+        st.session_state["ac_history"].append({"role": "user", "text": text})
+        with st.chat_message("user"):
+            st.markdown(text)
+
+    state = st.session_state["ac_state"]
+    d     = st.session_state["ac_data"]
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # IDLE — wait for initial prompt
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_IDLE:
+        with st.chat_message("assistant"):
+            st.markdown(
+                "What item(s) would you like to add to Zoho?\n\n"
+                "Describe naturally — name, colors, sell price, purchase price, packing groups.\n"
+                "I'll extract the details and guide you step by step."
             )
-
-        if st.button("🔎 Search Base Item", key="agent_search_base", disabled=not auth_ok):
-            if base_search.strip() and len(base_search.strip()) >= 2:
-                try:
-                    tok = _get_token()
-                    _call_guard()
-                    r = requests.get(
-                        f"{API_BASE}/items",
-                        params={"organization_id": ORG_ID, "search_text": base_search.strip(), "per_page": 10, "filter_by": "Status.Active"},
-                        headers=_hdrs(tok), timeout=15,
-                    )
-                    _tick()
-                    results = r.json().get("items", [])
-                    st.session_state["agent_search_results"] = results
-                    if not results:
-                        st.warning("No items found. Try a different search term.")
-                except Exception as e:
-                    st.error(f"Search failed: {e}")
-            else:
-                st.warning("Enter at least 2 characters to search.")
-
-        results = st.session_state.get("agent_search_results", [])
-        if results:
-            options = {f"{r['name']} (SKU: {r.get('sku','—')})": r["item_id"] for r in results}
-            selected_label = st.selectbox("Select base item:", list(options.keys()), key="agent_base_select")
-            base_item_id = options[selected_label]
-            st.success(f"✅ Base item ID: `{base_item_id}`")
-
-    # ── Create button ─────────────────────────────────────────────────────────
-    st.divider()
-    if not auth_ok:
-        st.warning("⚠️ Connect Zoho credentials in the sidebar to enable creation.")
+        prompt = st.chat_input(
+            "e.g. Saraswati Pendent purple black, sell ₹480, buy ₹250, pack of 6 and 12",
+            key="ac_chat_input",
+        )
+        if prompt:
+            usr(prompt)
+            with st.spinner("Gemini is reading your prompt…"):
+                extracted = _ac_gemini_extract(prompt)
+            if "error" in extracted:
+                bot(f"⚠️ Could not parse your prompt: {extracted['error']}\n\nPlease try again with more detail.")
+                st.rerun()
+                return
+            st.session_state["ac_data"] = extracted
+            d = extracted
+            attrs_str = f" (**{', '.join(d['attributes'])}**)" if d.get("attributes") else ""
+            pack_str  = ""
+            if d.get("grouping_values"):
+                pack_str = f"\n• Packs/groups: **{', '.join(d['grouping_values'])}** ({d.get('grouping_type','')})"
+            sell_warn = " ⚠️ *(not detected)*" if d["sell_price"] == 0 else ""
+            buy_warn  = " *(not detected)*"    if d["purchase_price"] == 0 else ""
+            msg = (
+                f"Here's what I understood:\n\n"
+                f"• Item: **{d['base_name']}**{attrs_str}\n"
+                f"• Sell price: ₹{d['sell_price']}{sell_warn}\n"
+                f"• Purchase price: ₹{d['purchase_price']}{buy_warn}\n"
+                f"• Unit: **{d['unit']}**  •  HSN: **{d['hsn']}**{pack_str}\n\n"
+                f"Does this look right?"
+            )
+            bot(msg)
+            st.session_state["ac_state"] = _AC_CONFIRM_BASE
+            st.rerun()
         return
 
-    if st.button("✅ Create Item in Zoho", type="primary", key="agent_create_btn", disabled=not auth_ok):
-        if not item_name.strip():
-            st.error("Item name is required.")
-            return
-        if price <= 0:
-            st.error("Price must be greater than 0.")
-            return
-
-        try:
-            tok = _get_token()
-
-            if item_type == "Standard":
-                payload = {
-                    "name": item_name.strip(),
-                    "rate": price,
-                    "unit": unit,
-                    "hsn_or_sac": hsn,
-                    "product_type": "goods",
-                    "item_type": "inventory",
-                    "account_id": "",
-                    "purchase_rate": price,
-                    "initial_stock": qty,
-                    "initial_stock_rate": price,
-                }
-                if dry_run:
-                    st.info(f"🔬 Dry Run — would POST /items with: `{item_name}` ₹{price} qty={qty}")
+    # ══════════════════════════════════════════════════════════════════════════
+    # CONFIRM_BASE — confirm or edit extracted details
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_CONFIRM_BASE:
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("✅ Looks correct, continue", key="ac_cb_ok"):
+                usr("Looks correct, continue")
+                attrs = d.get("attributes", [])
+                if attrs:
+                    bot(
+                        f"I see **{len(attrs)} color/variant(s):** {', '.join(attrs)}\n\n"
+                        "Should I create **separate items per color** (different stock per color) "
+                        "or **one combined item**?"
+                    )
+                    st.session_state["ac_state"] = _AC_ATTR_MODE
                 else:
-                    resp = create_item(tok, payload)
-                    if resp.get("code") == 0:
-                        created = resp.get("item", {})
-                        st.success(f"✅ Created **{created.get('name')}** (ID: `{created.get('item_id')}`) in Zoho Inventory!")
-                        st.session_state.pop("agent_parsed", None)
-                    else:
-                        st.error(f"❌ Zoho error: {resp.get('message', 'Unknown error')}")
+                    bot("What is the **initial stock** quantity, reorder point, and vendor?")
+                    st.session_state["ac_state"] = _AC_STOCK
+                st.rerun()
+        with c2:
+            if st.button("✏️ Edit details first", key="ac_cb_edit"):
+                usr("I want to edit the details")
+                st.session_state["ac_state"] = _AC_EDIT
+                st.rerun()
+        return
 
-            else:  # Composite
-                if not base_item_id:
-                    st.error("Search and select a base item first.")
+    # ══════════════════════════════════════════════════════════════════════════
+    # EDIT — quick edit form
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_EDIT:
+        with st.form("ac_edit_form"):
+            st.markdown("**Edit item details:**")
+            fc1, fc2, fc3 = st.columns(3)
+            with fc1:
+                new_name  = st.text_input("Item name", value=d.get("base_name", ""))
+                new_attrs = st.text_input(
+                    "Colors/variants (comma-separated)",
+                    value=", ".join(d.get("attributes", [])),
+                    help="Leave blank if no variants"
+                )
+            with fc2:
+                new_sell = st.number_input("Sell price (₹)", value=float(d.get("sell_price", 0)), min_value=0.0, step=1.0)
+                new_buy  = st.number_input("Purchase price (₹)", value=float(d.get("purchase_price", 0)), min_value=0.0, step=1.0)
+            with fc3:
+                new_unit = st.text_input("Unit", value=d.get("unit", "nos"))
+                new_hsn  = st.text_input("HSN", value=d.get("hsn", "71179090"))
+
+            if st.form_submit_button("✅ Save and continue"):
+                attrs_new = [a.strip() for a in new_attrs.split(",") if a.strip()]
+                st.session_state["ac_data"].update({
+                    "base_name":      new_name.strip(),
+                    "attributes":     attrs_new,
+                    "sell_price":     float(new_sell),
+                    "purchase_price": float(new_buy),
+                    "unit":           new_unit.strip(),
+                    "hsn":            new_hsn.strip(),
+                })
+                d = st.session_state["ac_data"]
+                warns = []
+                if new_buy > new_sell > 0:
+                    warns.append(f"⚠️ Purchase (₹{new_buy}) > sell (₹{new_sell}) — please double-check.")
+                if new_sell == 0:
+                    warns.append("⚠️ Sell price is ₹0.")
+                usr(f"Updated: {new_name}, sell ₹{new_sell}, buy ₹{new_buy}, unit {new_unit}")
+                if warns:
+                    bot("\n".join(warns))
+                if attrs_new:
+                    bot(
+                        f"I see **{len(attrs_new)} variant(s):** {', '.join(attrs_new)}\n\n"
+                        "Separate items per color, or one combined item?"
+                    )
+                    st.session_state["ac_state"] = _AC_ATTR_MODE
+                else:
+                    bot("What is the **initial stock**, reorder point, and vendor?")
+                    st.session_state["ac_state"] = _AC_STOCK
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ATTR_MODE — separate variants or combined?
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_ATTR_MODE:
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("📦 Separate item per color", key="ac_am_sep"):
+                usr("Separate item per color")
+                st.session_state["ac_data"]["attribute_handling"] = "separate"
+                bot(
+                    f"Do all colors ({', '.join(d.get('attributes', []))}) have the "
+                    f"**same sell price (₹{d['sell_price']})** and **purchase price (₹{d['purchase_price']})**?"
+                )
+                st.session_state["ac_state"] = _AC_ATTR_PRICE
+                st.rerun()
+        with c2:
+            if st.button("🗂️ One combined item", key="ac_am_comb"):
+                usr("One combined item")
+                st.session_state["ac_data"]["attribute_handling"] = "combined"
+                new_name = f"{d['base_name']} {' '.join(d.get('attributes', []))}".strip()
+                st.session_state["ac_data"]["base_name"]  = new_name
+                st.session_state["ac_data"]["attributes"] = []
+                bot(f"Item will be created as: **{new_name}**\n\nWhat is the **initial stock**, reorder point, and vendor?")
+                st.session_state["ac_state"] = _AC_STOCK
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ATTR_PRICE — same or different prices per variant?
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_ATTR_PRICE:
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("✅ Yes, same price for all", key="ac_ap_same"):
+                usr("Yes, same price for all")
+                attr_prices = {}
+                for a in d.get("attributes", []):
+                    attr_prices[a] = {"sell": d["sell_price"], "purchase": d["purchase_price"]}
+                attr_prices["default"] = {"sell": d["sell_price"], "purchase": d["purchase_price"]}
+                st.session_state["ac_data"]["attr_prices"] = attr_prices
+                bot("What is the **initial stock per color**, reorder point, and vendor?")
+                st.session_state["ac_state"] = _AC_STOCK
+                st.rerun()
+        with c2:
+            if st.button("🔢 No, different price per color", key="ac_ap_diff"):
+                usr("Different price per color")
+                st.session_state["ac_attr_queue"] = list(d.get("attributes", []))
+                st.session_state["ac_data"]["attr_prices"] = {}
+                current = st.session_state["ac_attr_queue"][0] if st.session_state["ac_attr_queue"] else ""
+                bot(f"Enter prices for **{current}**:")
+                st.session_state["ac_state"] = _AC_ATTR_PRICE_N
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # ATTR_PRICE_N — collect price per variant one at a time
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_ATTR_PRICE_N:
+        queue = st.session_state.get("ac_attr_queue", [])
+        if not queue:
+            bot("Got all prices. What is the **initial stock**, reorder point, and vendor?")
+            st.session_state["ac_state"] = _AC_STOCK
+            st.rerun()
+            return
+
+        current_attr = queue[0]
+        with st.form(f"ac_apn_{current_attr.replace(' ','_')}_form"):
+            st.markdown(f"**{current_attr}** — set prices:")
+            ac1, ac2 = st.columns(2)
+            with ac1:
+                a_sell = st.number_input("Sell price (₹)", min_value=0.0, step=1.0, key=f"ac_sell_{current_attr}")
+            with ac2:
+                a_buy = st.number_input("Purchase price (₹)", min_value=0.0, step=1.0, key=f"ac_buy_{current_attr}")
+            if st.form_submit_button(f"Set {current_attr} price →"):
+                if a_sell == 0:
+                    st.warning("⚠️ Sell price is ₹0 — please enter a valid price.")
                     return
-                payload = {
-                    "name": item_name.strip(),
-                    "rate": price,
-                    "unit": unit,
-                    "hsn_or_sac": hsn,
-                    "product_type": "goods",
-                    "is_combo_product": True,
-                    "composite_item_components": [
-                        {
-                            "item_id": base_item_id,
-                            "quantity": pack_qty,
-                        }
-                    ],
+                if a_buy > a_sell:
+                    st.warning(f"⚠️ Purchase (₹{a_buy}) > sell (₹{a_sell}) — check for typos.")
+                st.session_state["ac_data"]["attr_prices"][current_attr] = {
+                    "sell": a_sell, "purchase": a_buy
                 }
-                if dry_run:
-                    st.info(f"🔬 Dry Run — would POST /compositeitems: `{item_name}` ₹{price}, {pack_qty}x base `{base_item_id}`")
-                else:
-                    resp = create_composite(tok, payload)
-                    if resp.get("code") == 0:
-                        created = resp.get("composite_item", {})
-                        st.success(f"✅ Created composite **{created.get('name')}** (ID: `{created.get('composite_item_id')}`) in Zoho Inventory!")
-                        st.session_state.pop("agent_parsed", None)
-                        st.session_state.pop("agent_search_results", None)
-                    else:
-                        st.error(f"❌ Zoho error: {resp.get('message', 'Unknown error')}")
+                usr(f"{current_attr}: sell ₹{a_sell}, buy ₹{a_buy}")
+                st.session_state["ac_attr_queue"].pop(0)
+                remaining = st.session_state["ac_attr_queue"]
+                if remaining:
+                    bot(f"Now enter prices for **{remaining[0]}**:")
+                st.rerun()
+        return
 
-        except Exception as e:
-            st.error(f"Error: {e}")
+    # ══════════════════════════════════════════════════════════════════════════
+    # STOCK — initial stock, reorder point, vendor
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_STOCK:
+        with st.form("ac_stock_form"):
+            sc1, sc2, sc3 = st.columns(3)
+            with sc1:
+                stock_val   = st.number_input("Initial stock (units)", min_value=0, value=int(d.get("initial_stock", 0)))
+            with sc2:
+                reorder_val = st.number_input("Reorder point (default 48)", min_value=0, value=d.get("reorder_point", 48))
+            with sc3:
+                vendor_val  = st.text_input("Preferred vendor (optional)", value=d.get("vendor", ""))
+
+            if st.form_submit_button("Next →"):
+                st.session_state["ac_data"].update({
+                    "initial_stock": int(stock_val),
+                    "reorder_point": int(reorder_val),
+                    "vendor":        vendor_val.strip(),
+                })
+                d = st.session_state["ac_data"]
+                usr(
+                    f"Stock: {stock_val}, reorder: {reorder_val}"
+                    + (f", vendor: {vendor_val}" if vendor_val else "")
+                )
+
+                has_composites = d.get("has_composites") and d.get("grouping_values")
+                if has_composites:
+                    ambig = d.get("ambiguous_units", [])
+                    if ambig:
+                        st.session_state["ac_custom_queue"] = list(ambig)
+                        bot(f"I see a custom unit: **{ambig[0]}**. How many base pieces is 1 {ambig[0]}?")
+                        st.session_state["ac_state"] = _AC_CUSTOM_N
+                    else:
+                        _ac_build_pack_defs(st.session_state["ac_data"])
+                        d     = st.session_state["ac_data"]
+                        packs = d.get("pack_defs", [])
+                        if not packs:
+                            # Weight/length with only 1 value → no composites
+                            bot(_ac_format_plan(d))
+                            st.session_state["ac_state"] = _AC_CONFIRM
+                        else:
+                            attrs = d.get("attributes", [])
+                            if attrs and d.get("attribute_handling") == "separate" and len(attrs) > 1:
+                                bot(
+                                    f"Should composites be created for **all {len(attrs)} colors** "
+                                    f"({', '.join(attrs)}), or only specific ones?"
+                                )
+                                st.session_state["ac_state"] = _AC_COMP_COVER
+                            else:
+                                st.session_state["ac_data"]["composite_coverage"] = "all"
+                                st.session_state["ac_pack_queue"] = [p["label"] for p in packs]
+                                first = packs[0]
+                                bot(
+                                    f"Composites detected ({len(packs)} type(s)).\n\n"
+                                    f"**{first['label']}** = {first['qty']}× base. "
+                                    f"What is the **sell price**? *(Leave purchase at 0 to auto-set at 60% of sell)*"
+                                )
+                                st.session_state["ac_state"] = _AC_COMP_PRICE_N
+                else:
+                    st.session_state["ac_data"]["pack_defs"] = []
+                    bot(_ac_format_plan(d))
+                    st.session_state["ac_state"] = _AC_CONFIRM
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # CUSTOM_N — quantity per custom/ambiguous unit
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_CUSTOM_N:
+        queue = st.session_state.get("ac_custom_queue", [])
+        if not queue:
+            _ac_build_pack_defs(st.session_state["ac_data"])
+            d     = st.session_state["ac_data"]
+            packs = d.get("pack_defs", [])
+            if packs:
+                attrs = d.get("attributes", [])
+                if attrs and d.get("attribute_handling") == "separate" and len(attrs) > 1:
+                    bot(f"Should composites be for **all {len(attrs)} colors** or specific ones?")
+                    st.session_state["ac_state"] = _AC_COMP_COVER
+                else:
+                    st.session_state["ac_data"]["composite_coverage"] = "all"
+                    st.session_state["ac_pack_queue"] = [p["label"] for p in packs]
+                    bot(f"**{packs[0]['label']}** = {packs[0]['qty']}× base. Sell price?")
+                    st.session_state["ac_state"] = _AC_COMP_PRICE_N
+            else:
+                bot(_ac_format_plan(d))
+                st.session_state["ac_state"] = _AC_CONFIRM
+            st.rerun()
+            return
+
+        unit_name = queue[0]
+        with st.form(f"ac_cu_{unit_name.replace(' ','_')}_form"):
+            st.markdown(f"How many base pieces is **1 {unit_name}**?")
+            cu_qty = st.number_input("Quantity per unit", min_value=1, value=12)
+            if st.form_submit_button(f"Set {unit_name} quantity →"):
+                custom_qtys = st.session_state["ac_data"].setdefault("custom_unit_qtys", {})
+                custom_qtys[unit_name] = int(cu_qty)
+                usr(f"1 {unit_name} = {cu_qty} pieces")
+                st.session_state["ac_custom_queue"].pop(0)
+                remaining = st.session_state["ac_custom_queue"]
+                if remaining:
+                    bot(f"How many base pieces is **1 {remaining[0]}**?")
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # COMP_COVER — which variants get composites
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_COMP_COVER:
+        attrs = d.get("attributes", [])
+        base  = d.get("base_name", "")
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button(f"✅ All {len(attrs)} colors", key="ac_cc_all"):
+                usr(f"All {len(attrs)} colors")
+                st.session_state["ac_data"]["composite_coverage"] = "all"
+                packs = d.get("pack_defs", [])
+                st.session_state["ac_pack_queue"] = [p["label"] for p in packs]
+                bot(
+                    f"**{packs[0]['label']}** = {packs[0]['qty']}× base, applies to all colors. "
+                    f"Sell price?"
+                )
+                st.session_state["ac_state"] = _AC_COMP_PRICE_N
+                st.rerun()
+        with c2:
+            st.markdown("Or pick specific colors:")
+            selected = st.multiselect("Select colors:", attrs, key="ac_cc_select")
+            if st.button("✅ Confirm selection", key="ac_cc_specific") and selected:
+                usr(f"Specific colors: {', '.join(selected)}")
+                st.session_state["ac_data"]["composite_coverage"] = [
+                    f"{base} {a}".strip() for a in selected
+                ]
+                packs = d.get("pack_defs", [])
+                st.session_state["ac_pack_queue"] = [p["label"] for p in packs]
+                bot(f"**{packs[0]['label']}** = {packs[0]['qty']}× base. Sell price?")
+                st.session_state["ac_state"] = _AC_COMP_PRICE_N
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # COMP_PRICE_N — collect sell + purchase price per pack type
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_COMP_PRICE_N:
+        queue = st.session_state.get("ac_pack_queue", [])
+        if not queue:
+            bot(_ac_format_plan(d))
+            st.session_state["ac_state"] = _AC_CONFIRM
+            st.rerun()
+            return
+
+        current_label = queue[0]
+        pk  = next((p for p in d.get("pack_defs", []) if p["label"] == current_label), {})
+        qty = pk.get("qty", 1)
+
+        with st.form(f"ac_csp_{current_label.replace(' ','_')}_form"):
+            st.markdown(f"**{current_label}** ({qty}× base) — set prices:")
+            pp1, pp2 = st.columns(2)
+            with pp1:
+                p_sell = st.number_input("Sell price (₹)", min_value=0.0, step=1.0, key=f"ac_ps_{current_label}")
+            with pp2:
+                p_buy = st.number_input(
+                    "Purchase price (₹) — 0 = auto (60% of sell)",
+                    min_value=0.0, step=1.0, key=f"ac_pb_{current_label}"
+                )
+            if st.form_submit_button(f"Set {current_label} price →"):
+                if p_sell == 0:
+                    st.warning("⚠️ Sell price is ₹0 — please enter a valid price.")
+                    return
+                auto_buy = round(p_sell * 0.6, 2) if p_buy == 0 else p_buy
+                if auto_buy > p_sell:
+                    st.warning(f"⚠️ Purchase (₹{auto_buy}) > sell (₹{p_sell}) — check for typos.")
+                for pk2 in st.session_state["ac_data"]["pack_defs"]:
+                    if pk2["label"] == current_label:
+                        pk2["sell"]     = p_sell
+                        pk2["purchase"] = auto_buy
+                usr(f"{current_label}: sell ₹{p_sell}, buy ₹{auto_buy}")
+                st.session_state["ac_pack_queue"].pop(0)
+                remaining = st.session_state["ac_pack_queue"]
+                if remaining:
+                    next_pk = next((p for p in d.get("pack_defs", []) if p["label"] == remaining[0]), {})
+                    bot(f"**{remaining[0]}** ({next_pk.get('qty',1)}× base). Sell price?")
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # CONFIRM — full plan review + create button
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_CONFIRM:
+        errors = _ac_validate_plan(d)
+        total  = len(_ac_base_item_names(d)) + len(_ac_composite_defs(d))
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            label = f"🚀 Create {total} item(s)" + (" (Dry Run)" if dry_run else "")
+            if st.button(label, key="ac_conf_go", type="primary", disabled=(bool(errors) or not auth_ok)):
+                usr(label)
+                bot("Checking Zoho for existing items…")
+                st.session_state["ac_state"] = _AC_CHECK_DUPES
+                st.rerun()
+        with c2:
+            if st.button("✏️ Edit something", key="ac_conf_edit"):
+                usr("Edit something")
+                st.session_state["ac_state"] = _AC_EDIT
+                st.rerun()
+        with c3:
+            if st.button("❌ Cancel", key="ac_conf_cancel"):
+                for k in ["ac_state", "ac_history", "ac_data", "ac_pack_queue",
+                          "ac_attr_queue", "ac_custom_queue", "ac_dupes", "ac_overwrite"]:
+                    st.session_state.pop(k, None)
+                st.rerun()
+
+        if errors:
+            for err in errors:
+                st.error(err)
+        if not auth_ok:
+            st.warning("⚠️ Zoho not connected — cannot create items.")
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # CHECK_DUPES — auto-check Zoho for duplicates
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_CHECK_DUPES:
+        with st.spinner("Checking Zoho for existing items…"):
+            try:
+                token = get_token()
+                dupes = []
+                for name in _ac_base_item_names(d):
+                    item_id, _ = find_item(token, name)
+                    if item_id:
+                        dupes.append({"name": name, "item_id": item_id})
+                    time.sleep(0.2)
+                for comp_name, _, _ in _ac_composite_defs(d):
+                    comp_id, _ = find_composite(token, comp_name)
+                    if comp_id:
+                        dupes.append({"name": comp_name, "item_id": comp_id})
+                    time.sleep(0.2)
+
+                st.session_state["ac_dupes"] = dupes
+                if dupes:
+                    names_str = "\n".join(f"  • {x['name']}" for x in dupes)
+                    bot(
+                        f"Found **{len(dupes)} item(s)** already in Zoho:\n{names_str}\n\n"
+                        "What should I do with these?"
+                    )
+                    st.session_state["ac_state"] = _AC_HANDLE_DUPES
+                else:
+                    bot("No duplicates found ✅ — creating all items now…")
+                    st.session_state["ac_state"] = _AC_CREATING
+                st.rerun()
+            except Exception as e:
+                st.error(f"Duplicate check failed: {e}")
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # HANDLE_DUPES — user chooses what to do with existing items
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_HANDLE_DUPES:
+        dupes = st.session_state.get("ac_dupes", [])
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            if st.button("⏭️ Skip existing, create new only", key="ac_d_skip"):
+                usr("Skip existing, create new only")
+                st.session_state["ac_overwrite"] = set()
+                st.session_state["ac_state"] = _AC_CREATING
+                st.rerun()
+        with c2:
+            if st.button("♻️ Overwrite all existing", key="ac_d_overwrite"):
+                usr("Overwrite all existing")
+                st.session_state["ac_overwrite"] = {x["name"] for x in dupes}
+                st.session_state["ac_state"] = _AC_CREATING
+                st.rerun()
+        with c3:
+            if st.button("❌ Cancel", key="ac_d_cancel"):
+                usr("Cancel")
+                for k in ["ac_state", "ac_history", "ac_data", "ac_pack_queue",
+                          "ac_attr_queue", "ac_custom_queue", "ac_dupes", "ac_overwrite"]:
+                    st.session_state.pop(k, None)
+                st.rerun()
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # CREATING — execute item creation in Zoho
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_CREATING:
+        overwrite = st.session_state.get("ac_overwrite", set())
+        with st.spinner("Creating items in Zoho… please wait"):
+            try:
+                token   = get_token()
+                results = _ac_do_create(token, d, overwrite, dry_run)
+
+                created = [r for r in results if "✅" in r["status"]]
+                updated = [r for r in results if "♻️" in r["status"]]
+                skipped = [r for r in results if "⏭️" in r["status"]]
+                dryruns = [r for r in results if "🔬" in r["status"]]
+                errors  = [r for r in results if "❌" in r["status"]]
+
+                lines = []
+                for r in results:
+                    id_str = f" `{r['item_id']}`" if r.get("item_id") and r["item_id"] not in ("DRY", "") else ""
+                    lines.append(f"{r['status']} **{r['name']}**{id_str}")
+
+                summary = (
+                    f"{len(created)} created, {len(updated)} updated, "
+                    f"{len(skipped)} skipped, {len(errors)} failed"
+                    + (f", {len(dryruns)} dry run" if dryruns else "")
+                )
+                bot("\n".join(lines) + f"\n\n**Summary:** {summary}")
+                st.session_state["ac_state"] = _AC_DONE
+                st.rerun()
+            except Exception as e:
+                st.error(f"Creation failed: {e}")
+        return
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # DONE — offer to start over
+    # ══════════════════════════════════════════════════════════════════════════
+    if state == _AC_DONE:
+        if st.button("➕ Add another item", key="ac_done_new", type="primary"):
+            for k in ["ac_state", "ac_history", "ac_data", "ac_pack_queue",
+                      "ac_attr_queue", "ac_custom_queue", "ac_dupes", "ac_overwrite"]:
+                st.session_state.pop(k, None)
+            st.rerun()
+        return
 
 
 if __name__ == "__main__":
