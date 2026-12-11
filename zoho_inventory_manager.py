@@ -949,6 +949,27 @@ def _sidebar() -> tuple:
             else:
                 st.warning("All three fields are required.")
 
+    # ── Gemini API key ──
+    st.sidebar.divider()
+    with st.sidebar.expander("🤖 Gemini AI Key (for AI Agent tab)", expanded=False):
+        st.caption("Get a free key at [aistudio.google.com](https://aistudio.google.com/apikey)")
+        existing_key = st.session_state.get("gemini_key_input", "")
+        # Pre-fill from secrets if available
+        if not existing_key:
+            try:
+                existing_key = st.secrets.get("gemini_api_key", "")
+            except Exception:
+                existing_key = ""
+        gemini_key_input = st.text_input(
+            "Gemini API Key",
+            value=existing_key,
+            type="password",
+            key="gemini_key_input",
+            placeholder="AIzaSy...",
+        )
+        if gemini_key_input:
+            st.sidebar.success("✅ Gemini key set")
+
     return auth_ok, dry_run
 
 
@@ -3263,6 +3284,274 @@ if "qsu_date_override" not in st.session_state:
     st.session_state["qsu_date_override"] = None
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 11 — INDIA POST BOOKING (Daakly API)
+# ══════════════════════════════════════════════════════════════════════════════
+DAKLY_BASE = "https://api.daakly.com/api/v1"
+_DK_COLS = ["✓", "Order #", "Name", "Phone", "Pincode", "Weight (g)",
+            "L (cm)", "B (cm)", "H (cm)", "Contents", "Service"]
+
+
+def _dk_key() -> str:
+    k = st.session_state.get("dk_api_key", "").strip()
+    if k:
+        return k
+    try:
+        return st.secrets.get("daakly_api_key", "").strip()
+    except Exception:
+        return ""
+
+
+def _dk_call(method: str, path: str, body: dict | None = None, idem: str | None = None):
+    """Returns (http_status, json). Never raises on API errors."""
+    headers = {"X-API-Key": _dk_key(), "Content-Type": "application/json"}
+    if idem:
+        headers["Idempotency-Key"] = idem
+    try:
+        r = requests.request(method, f"{DAKLY_BASE}{path}", json=body,
+                             headers=headers, timeout=30)
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, {"error": {"code": "bad_response", "message": r.text[:200]}}
+    except Exception as e:
+        return 0, {"error": {"code": "network", "message": str(e)}}
+
+
+def _dk_err(js: dict) -> str:
+    e = (js or {}).get("error", {})
+    msg = e.get("message", "Unknown error")
+    f = (e.get("details") or {}).get("fields")
+    return f"{msg} {f}" if f else msg
+
+
+def _dk_phone(p: str) -> str:
+    return re.sub(r"\D", "", str(p or ""))[-10:]
+
+
+def _dk_party(name, line, city, state, pin, phone) -> dict:
+    line = (line or "").strip()
+    parts = [line[i:i + 80] for i in range(0, min(len(line), 240), 80)] or [""]
+    p = {"name": (name or "")[:80], "line1": parts[0],
+         "city": (city or "")[:80], "state": (state or "")[:80],
+         "pincode": str(pin or "").strip(), "phone": _dk_phone(phone)}
+    if len(parts) > 1: p["line2"] = parts[1]
+    if len(parts) > 2: p["line3"] = parts[2]
+    return p
+
+
+def _dk_order_rows(token: str, dates, status: str):
+    start_d, end_d = dates
+    orders, d = [], start_d
+    while d <= end_d:
+        for o in fetch_salesorders_by_date(token, d, status):
+            if not (o.get("shipping_address") or {}).get("address"):
+                try:
+                    o = get_salesorder_detail(token, o["salesorder_id"])
+                except Exception:
+                    pass
+            orders.append(o)
+        d += timedelta(days=1)
+    rows, meta = [], {}
+    for o in orders:
+        a = o.get("shipping_address") or {}
+        num = _lbl_s(o.get("salesorder_number"))
+        street = " ".join(filter(None, [_lbl_s(a.get("address") or a.get("street1")),
+                                        _lbl_s(a.get("street2"))])).strip()
+        rows.append({"✓": True, "Order #": num,
+                     "Name": _lbl_s(a.get("attention") or o.get("customer_name")),
+                     "Phone": _dk_phone(a.get("phone") or o.get("phone") or o.get("contact_phone")),
+                     "Pincode": _lbl_s(a.get("zip")),
+                     "Weight (g)": 500, "L (cm)": 20, "B (cm)": 15, "H (cm)": 10,
+                     "Contents": "Jewellery making raw materials",
+                     "Service": "business_parcel"})
+        meta[num] = {"so_id": o.get("salesorder_id", ""), "street": street,
+                     "city": _lbl_s(a.get("city")), "state": _lbl_s(a.get("state"))}
+    return pd.DataFrame(rows, columns=_DK_COLS), meta
+
+
+def tab_india_post(auth_ok: bool, dry_run: bool):
+    st.subheader("🇮🇳 India Post Booking (Daakly)")
+    st.caption("Zoho orders → weigh & edit → quote → book Speed Post / Business Parcel → labels. "
+               "You still hand parcels in at a post office (no doorstep pickup, no COD).")
+
+    ss = st.session_state
+    ss.setdefault("dk_df", None); ss.setdefault("dk_meta", {})
+    ss.setdefault("dk_results", {}); ss.setdefault("dk_quotes", {})
+
+    key = _dk_key()
+    mode = "—" if not key else ("🧪 TEST (sandbox, nothing real)" if key.startswith("dk_test_")
+                                else "🟢 LIVE (real bookings, wallet debited)")
+    with st.expander(f"⚙️ Daakly setup — mode: {mode}", expanded=not key):
+        st.text_input("Daakly API key", type="password", key="dk_api_key",
+                      placeholder="dk_test_… (start with a test key)",
+                      help="Or set `daakly_api_key` in Streamlit secrets.")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.text_input("Sender name", key="dk_s_name", value=ss.get("dk_s_name", "Maharani Shrungar"))
+            st.text_input("Sender phone", key="dk_s_phone")
+            st.text_input("Sender address line", key="dk_s_line")
+        with c2:
+            st.text_input("City", key="dk_s_city", value=ss.get("dk_s_city", "Pune"))
+            st.text_input("State", key="dk_s_state", value=ss.get("dk_s_state", "Maharashtra"))
+            st.text_input("Pincode of the post office you hand parcels in at", key="dk_s_pin",
+                          help="Used as the quote origin pincode.")
+        if key and st.button("🔌 Test connection"):
+            s, js = _dk_call("GET", "/auth/me")
+            st.success(f"Connected: {js}") if s == 200 else st.error(_dk_err(js))
+
+    if not key:
+        st.info("Paste your Daakly **test** API key above to begin.")
+        return
+
+    with st.expander("🔍 Fetch orders from Zoho", expanded=ss["dk_df"] is None):
+        f1, f2, f3 = st.columns([2, 1, 1])
+        with f1:
+            raw = st.date_input("Date range", value=(date.today(), date.today()), key="dk_dates")
+            dates = (raw, raw) if isinstance(raw, date) else (
+                (raw[0], raw[0]) if len(raw) == 1 else (raw[0], raw[1]))
+        with f2:
+            status = st.selectbox("Status", ["Confirmed", "All", "Invoiced"], key="dk_status")
+        with f3:
+            st.write(""); st.write("")
+            if st.button("🔄 Fetch", type="primary", disabled=not auth_ok, use_container_width=True):
+                with st.spinner("Fetching orders…"):
+                    try:
+                        df, meta = _dk_order_rows(get_token(), dates, status)
+                        ss["dk_df"], ss["dk_meta"], ss["dk_quotes"] = df, meta, {}
+                        st.rerun()
+                    except Exception as e:
+                        st.error(str(e))
+
+    df = ss["dk_df"]
+    if df is None:
+        return
+    if df.empty:
+        st.warning("No orders found for that range.")
+        return
+
+    st.markdown("**Edit weight, size and service for each parcel** (use real packed weight — India Post surcharges mismatches):")
+    edited = st.data_editor(
+        df, hide_index=True, use_container_width=True, key="dk_editor",
+        column_config={
+            "✓": st.column_config.CheckboxColumn(width="small"),
+            "Order #": st.column_config.TextColumn(disabled=True),
+            "Weight (g)": st.column_config.NumberColumn(min_value=1, max_value=35000, step=10),
+            "Service": st.column_config.SelectboxColumn(options=["business_parcel", "speed_post"]),
+        })
+    sel = edited[edited["✓"]]
+    origin = ss.get("dk_s_pin", "").strip()
+
+    def _row_problems(r) -> list:
+        p = []
+        if not re.fullmatch(r"\d{6}", str(r["Pincode"]).strip()): p.append("pincode")
+        if len(_dk_phone(r["Phone"])) != 10: p.append("phone")
+        if not str(r["Name"]).strip(): p.append("name")
+        if not str(r["Contents"]).strip(): p.append("contents")
+        m = ss["dk_meta"].get(r["Order #"], {})
+        if not m.get("street") or not m.get("city") or not m.get("state"): p.append("address")
+        return p
+
+    bad = {r["Order #"]: _row_problems(r) for _, r in sel.iterrows() if _row_problems(r)}
+    if bad:
+        st.warning("Fix before booking: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in bad.items()))
+    sender_ok = bool(origin) and len(_dk_phone(ss.get("dk_s_phone", ""))) == 10 and ss.get("dk_s_line", "").strip()
+    if not sender_ok:
+        st.warning("Complete the sender details (phone, address, hand-in pincode) in Daakly setup.")
+
+    qc, bc = st.columns(2)
+    # ── Quote ────────────────────────────────────────────────────────────────
+    with qc:
+        if st.button("💰 Get quotes", disabled=sel.empty or not origin, use_container_width=True):
+            for _, r in sel.iterrows():
+                s, js = _dk_call("POST", "/quotes", {
+                    "origin_pincode": origin, "destination_pincode": str(r["Pincode"]).strip(),
+                    "weight_g": int(r["Weight (g)"]), "length_cm": float(r["L (cm)"]),
+                    "breadth_cm": float(r["B (cm)"]), "height_cm": float(r["H (cm)"]),
+                    "service": r["Service"]})
+                if s == 200 and js.get("quotes"):
+                    q = js["quotes"][0]
+                    ss["dk_quotes"][r["Order #"]] = {
+                        "total": q["total_paise"] / 100, "billable_g": q["billable_weight_g"],
+                        "est": q.get("is_estimate"), "id": q.get("quote_id")}
+                else:
+                    ss["dk_quotes"][r["Order #"]] = {"error": js.get("error", {}).get("message") or
+                                                     js.get("unserviceable_explanation") or "No quote"}
+    if ss["dk_quotes"]:
+        qrows = [{"Order #": k, **({"Error": v["error"]} if "error" in v else
+                  {"Total ₹": v["total"], "Billable g": v["billable_g"],
+                   "Estimate": "yes" if v["est"] else ""})} for k, v in ss["dk_quotes"].items()]
+        st.dataframe(pd.DataFrame(qrows), hide_index=True, use_container_width=True)
+        tot = sum(v.get("total", 0) for v in ss["dk_quotes"].values())
+        st.caption(f"Total postage for quoted parcels: **₹{tot:,.2f}** (final charge, GST included)")
+
+    # ── Book ─────────────────────────────────────────────────────────────────
+    with bc:
+        label = f"📮 Book {len(sel)} parcel(s)" + (" (dry run — no booking)" if dry_run else "")
+        if st.button(label, type="primary", use_container_width=True,
+                     disabled=sel.empty or bool(bad) or not sender_ok):
+            sender = _dk_party(ss.get("dk_s_name"), ss.get("dk_s_line"), ss.get("dk_s_city"),
+                               ss.get("dk_s_state"), origin, ss.get("dk_s_phone"))
+            prog = st.progress(0.0)
+            for i, (_, r) in enumerate(sel.iterrows()):
+                num = r["Order #"]
+                if num in ss["dk_results"] and ss["dk_results"][num].get("consignment"):
+                    continue  # already booked
+                if dry_run:
+                    ss["dk_results"][num] = {"status": "🔬 Dry run", "consignment": "", "id": ""}
+                    continue
+                m = ss["dk_meta"][num]
+                body = {
+                    "service": r["Service"], "sender": sender,
+                    "receiver": _dk_party(r["Name"], m["street"], m["city"], m["state"],
+                                          r["Pincode"], r["Phone"]),
+                    "weight_g": int(r["Weight (g)"]), "length_cm": float(r["L (cm)"]),
+                    "breadth_cm": float(r["B (cm)"]), "height_cm": float(r["H (cm)"]),
+                    "contents": str(r["Contents"])[:200], "client_reference": str(num)[:24],
+                    "office_pincode": origin,
+                }
+                # Same Zoho order → same key, so retries can never double-book
+                idem = str(uuid.uuid5(uuid.NAMESPACE_URL, f"maharani-{m['so_id'] or num}"))
+                s, js = _dk_call("POST", "/shipments", body, idem)
+                if s == 201:
+                    ss["dk_results"][num] = {"status": "✅ Booked", "consignment": js.get("consignment", ""),
+                                             "id": js.get("id", ""), "paise": js.get("postage_paise", 0)}
+                else:
+                    ss["dk_results"][num] = {"status": f"❌ {_dk_err(js)}", "consignment": "", "id": ""}
+                    if (js.get("error") or {}).get("code") == "insufficient_balance":
+                        st.error("Wallet too low — top up at daakly.com/app/wallet, then book again.")
+                        break
+                time.sleep(0.3)
+                prog.progress((i + 1) / len(sel))
+
+    # ── Results & labels ─────────────────────────────────────────────────────
+    if ss["dk_results"]:
+        st.divider()
+        st.markdown("**Bookings**")
+        res = pd.DataFrame([{"Order #": k, "Status": v["status"], "Article no.": v["consignment"],
+                             "Postage ₹": round(v.get("paise", 0) / 100, 2)}
+                            for k, v in ss["dk_results"].items()])
+        st.dataframe(res, hide_index=True, use_container_width=True)
+        st.download_button("⬇️ Download as CSV", res.to_csv(index=False), "india_post_bookings.csv", "text/csv")
+
+        booked = {k: v for k, v in ss["dk_results"].items() if v.get("id")}
+        if booked and st.button("🏷️ Fetch labels"):
+            ss["dk_labels"] = {}
+            for num, v in booked.items():
+                s, js = _dk_call("GET", f"/shipments/{v['id']}/label")
+                if s == 200 and js.get("url"):
+                    try:
+                        ss["dk_labels"][num] = requests.get(js["url"], timeout=30).content
+                    except Exception as e:
+                        st.error(f"{num}: {e}")
+                else:
+                    st.error(f"{num}: {_dk_err(js)}")
+        for num, pdf in (ss.get("dk_labels") or {}).items():
+            st.download_button(f"⬇️ Label {num}", pdf, f"label_{num}.pdf", "application/pdf", key=f"dk_lbl_{num}")
+        st.caption("⚠️ Don't cancel after downloading a label — the postage is not refunded. "
+                   "Hand the parcels in at the post office you chose.")
+
+
 def main():
     st.title("🏺 Maharani Inventory Tool")
     st.caption(
@@ -3279,7 +3568,7 @@ def main():
             icon="🔬",
         )
 
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 = st.tabs([
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11 = st.tabs([
         "📦 Standard Items",
         "🏗️ Composite Packs",
         "📮 Labels & Shipping",
@@ -3290,6 +3579,7 @@ def main():
         "🖼️ WebP Converter",
         "⚡ Quick Status Update",
         "🤖 AI Agent",
+        "🇮🇳 India Post",
     ])
 
     with t1: tab_standard_items(auth_ok=auth_ok, dry_run=dry_run)
@@ -3302,6 +3592,7 @@ def main():
     with t8: tab_webp_converter()
     with t9: tab_quick_status_update(auth_ok=auth_ok, dry_run=dry_run)
     with t10: tab_ai_agent(auth_ok=auth_ok, dry_run=dry_run)
+    with t11: tab_india_post(auth_ok=auth_ok, dry_run=dry_run)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4600,7 +4891,12 @@ _AC_DONE          = "done"
 
 
 def _gemini_configured() -> bool:
-    """True if Gemini API key is set in Streamlit secrets."""
+    """True if Gemini API key is set (session state input or Streamlit secrets)."""
+    # 1. Check sidebar input first
+    key = st.session_state.get("gemini_key_input", "").strip()
+    if key and key != "YOUR_GEMINI_API_KEY_HERE":
+        return True
+    # 2. Fall back to Streamlit secrets
     try:
         key = st.secrets.get("gemini_api_key", "").strip()
         return bool(key and key != "YOUR_GEMINI_API_KEY_HERE")
@@ -4608,10 +4904,21 @@ def _gemini_configured() -> bool:
         return False
 
 
+def _get_gemini_key() -> str:
+    """Return the active Gemini API key (session state → secrets)."""
+    key = st.session_state.get("gemini_key_input", "").strip()
+    if key and key != "YOUR_GEMINI_API_KEY_HERE":
+        return key
+    try:
+        return st.secrets.get("gemini_api_key", "").strip()
+    except Exception:
+        return ""
+
+
 def _ac_gemini_extract(prompt: str) -> dict:
     """Use Gemini Flash to extract structured item data from a natural language prompt."""
     import google.generativeai as genai
-    genai.configure(api_key=st.secrets["gemini_api_key"].strip())
+    genai.configure(api_key=_get_gemini_key())
     model = genai.GenerativeModel("gemini-1.5-flash")
 
     sys_p = r"""You extract inventory item data for Maharani Shrungar (imitation jewellery raw materials, Pune, India).
