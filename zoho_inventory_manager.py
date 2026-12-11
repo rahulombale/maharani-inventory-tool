@@ -3368,7 +3368,7 @@ def _dk_order_rows(token: str, dates, status: str):
                      "City/State": ", ".join(filter(None, [_lbl_s(a.get("city")), _lbl_s(a.get("state"))])),
                      "Phone": phone,
                      "Pincode": _lbl_s(a.get("zip")),
-                     "Weight (g)": 500, "L (cm)": 20, "B (cm)": 15, "H (cm)": 10,
+                     "Weight (g)": 500, "L (cm)": 23, "B (cm)": 18, "H (cm)": 5,
                      "Contents": "Jewellery making raw materials",
                      "Service": "business_parcel"})
         meta[num] = {"so_id": o.get("salesorder_id", ""), "street": street,
