@@ -3288,7 +3288,7 @@ if "qsu_date_override" not in st.session_state:
 # TAB 11 — INDIA POST BOOKING (Daakly API)
 # ══════════════════════════════════════════════════════════════════════════════
 DAKLY_BASE = "https://api.daakly.com/api/v1"
-_DK_COLS = ["✓", "Order #", "Name", "Phone", "Pincode", "Weight (g)",
+_DK_COLS = ["✓ India Post", "Order #", "Courier", "Name", "Address", "City/State", "Phone", "Pincode", "Weight (g)",
             "L (cm)", "B (cm)", "H (cm)", "Contents", "Service"]
 
 
@@ -3358,9 +3358,15 @@ def _dk_order_rows(token: str, dates, status: str):
         num = _lbl_s(o.get("salesorder_number"))
         street = " ".join(filter(None, [_lbl_s(a.get("address") or a.get("street1")),
                                         _lbl_s(a.get("street2"))])).strip()
-        rows.append({"✓": True, "Order #": num,
+        phone = _dk_phone(a.get("phone") or o.get("phone") or o.get("contact_phone"))
+        pref = _db_get_pref(phone) if phone else None
+        courier = (pref or {}).get("courier", "") or ""
+        rows.append({"✓ India Post": courier == "POS",   # only pre-ticked if saved courier pref is POS
+                     "Order #": num, "Courier": courier,
                      "Name": _lbl_s(a.get("attention") or o.get("customer_name")),
-                     "Phone": _dk_phone(a.get("phone") or o.get("phone") or o.get("contact_phone")),
+                     "Address": street,
+                     "City/State": ", ".join(filter(None, [_lbl_s(a.get("city")), _lbl_s(a.get("state"))])),
+                     "Phone": phone,
                      "Pincode": _lbl_s(a.get("zip")),
                      "Weight (g)": 500, "L (cm)": 20, "B (cm)": 15, "H (cm)": 10,
                      "Contents": "Jewellery making raw materials",
@@ -3379,6 +3385,12 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
     ss.setdefault("dk_df", None); ss.setdefault("dk_meta", {})
     ss.setdefault("dk_results", {}); ss.setdefault("dk_quotes", {})
 
+    ss.setdefault("dk_s_phone", "9429535959")
+    ss.setdefault("dk_s_line", "Flat 201, Ashashankar Plaza, Near ICICI bank, Vidyanagar")
+    ss.setdefault("dk_s_pin", "411061")
+    ss.setdefault("dk_s_name", "Maharani Shrungar")
+    ss.setdefault("dk_s_city", "Pune")
+    ss.setdefault("dk_s_state", "Maharashtra")
     key = _dk_key()
     mode = "—" if not key else ("🧪 TEST (sandbox, nothing real)" if key.startswith("dk_test_")
                                 else "🟢 LIVE (real bookings, wallet debited)")
@@ -3388,12 +3400,12 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
                       help="Or set `daakly_api_key` in Streamlit secrets.")
         c1, c2 = st.columns(2)
         with c1:
-            st.text_input("Sender name", key="dk_s_name", value=ss.get("dk_s_name", "Maharani Shrungar"))
+            st.text_input("Sender name", key="dk_s_name")
             st.text_input("Sender phone", key="dk_s_phone")
             st.text_input("Sender address line", key="dk_s_line")
         with c2:
-            st.text_input("City", key="dk_s_city", value=ss.get("dk_s_city", "Pune"))
-            st.text_input("State", key="dk_s_state", value=ss.get("dk_s_state", "Maharashtra"))
+            st.text_input("City", key="dk_s_city")
+            st.text_input("State", key="dk_s_state")
             st.text_input("Pincode of the post office you hand parcels in at", key="dk_s_pin",
                           help="Used as the quote origin pincode.")
         if key and st.button("🔌 Test connection"):
@@ -3430,16 +3442,22 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
         st.warning("No orders found for that range.")
         return
 
-    st.markdown("**Edit weight, size and service for each parcel** (use real packed weight — India Post surcharges mismatches):")
+    st.markdown("**Tick the parcels going via India Post**, then set weight, size and service (use real packed weight — India Post surcharges mismatches):")
     edited = st.data_editor(
         df, hide_index=True, use_container_width=True, key="dk_editor",
         column_config={
-            "✓": st.column_config.CheckboxColumn(width="small"),
+            "✓ India Post": st.column_config.CheckboxColumn(
+                width="small", help="Tick only the parcels going via India Post"),
             "Order #": st.column_config.TextColumn(disabled=True),
+            "Courier": st.column_config.TextColumn(disabled=True, width="small",
+                                                   help="Saved courier preference (POS = India Post)"),
+            "Name": st.column_config.TextColumn(disabled=True),
+            "Address": st.column_config.TextColumn(disabled=True, width="large"),
+            "City/State": st.column_config.TextColumn(disabled=True),
             "Weight (g)": st.column_config.NumberColumn(min_value=1, max_value=35000, step=10),
             "Service": st.column_config.SelectboxColumn(options=["business_parcel", "speed_post"]),
         })
-    sel = edited[edited["✓"]]
+    sel = edited[edited["✓ India Post"]]
     origin = ss.get("dk_s_pin", "").strip()
 
     def _row_problems(r) -> list:
