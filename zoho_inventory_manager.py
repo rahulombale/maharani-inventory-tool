@@ -957,7 +957,7 @@ def _sidebar() -> tuple:
         # Pre-fill from secrets if available
         if not existing_key:
             try:
-                existing_key = st.secrets.get("gemini_api_key", "")
+                existing_key = _secret("gemini_api_key")
             except Exception:
                 existing_key = ""
         gemini_key_input = st.text_input(
@@ -3296,10 +3296,7 @@ def _dk_key() -> str:
     k = st.session_state.get("dk_api_key", "").strip()
     if k:
         return k
-    try:
-        return st.secrets.get("daakly_api_key", "").strip()
-    except Exception:
-        return ""
+    return _secret("daakly_api_key")
 
 
 def _dk_call(method: str, path: str, body: dict | None = None, idem: str | None = None):
@@ -3395,16 +3392,15 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
     mode = "—" if not key else ("🧪 TEST (sandbox, nothing real)" if key.startswith("dk_test_")
                                 else "🟢 LIVE (real bookings, wallet debited)")
     with st.expander(f"⚙️ Daakly setup — mode: {mode}", expanded=not key):
-        _from_secrets = False
-        try:
-            _from_secrets = bool(st.secrets.get("daakly_api_key", "").strip())
-        except Exception:
-            pass
+        _from_secrets = bool(_secret("daakly_api_key"))
         if _from_secrets and not st.session_state.get("dk_api_key", "").strip():
             st.success("🔐 Key loaded from Streamlit secrets — nothing to enter here.")
         st.text_input("Override API key (optional)", type="password", key="dk_api_key",
                       placeholder="Leave blank to use the key from secrets",
                       help="Only for temporary testing. Overrides `daakly_api_key` in secrets.")
+        with st.popover("🩺 Secrets diagnostic"):
+            st.caption("Secret names the app can see (values never shown):")
+            st.code("\n".join(_secret_names()) or "(none found)")
         c1, c2 = st.columns(2)
         with c1:
             st.text_input("Sender name", key="dk_s_name")
@@ -4915,6 +4911,38 @@ _AC_CREATING      = "creating"
 _AC_DONE          = "done"
 
 
+def _secret(name: str) -> str:
+    """Find a secret at top level or inside any [section] of Streamlit secrets."""
+    try:
+        v = st.secrets.get(name)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+        for sec in list(st.secrets.keys()):
+            sub = st.secrets[sec]
+            if hasattr(sub, "get") and not isinstance(sub, str):
+                v = sub.get(name)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _secret_names() -> list:
+    """Names only (never values) of secrets, for diagnostics."""
+    out = []
+    try:
+        for k in st.secrets.keys():
+            sub = st.secrets[k]
+            if hasattr(sub, "keys") and not isinstance(sub, str):
+                out += [f"[{k}] {x}" for x in sub.keys()]
+            else:
+                out.append(str(k))
+    except Exception:
+        pass
+    return out
+
+
 def _gemini_configured() -> bool:
     """True if Gemini API key is set (session state input or Streamlit secrets)."""
     # 1. Check sidebar input first
@@ -4922,11 +4950,8 @@ def _gemini_configured() -> bool:
     if key and key != "YOUR_GEMINI_API_KEY_HERE":
         return True
     # 2. Fall back to Streamlit secrets
-    try:
-        key = st.secrets.get("gemini_api_key", "").strip()
-        return bool(key and key != "YOUR_GEMINI_API_KEY_HERE")
-    except Exception:
-        return False
+    key = _secret("gemini_api_key")
+    return bool(key and key != "YOUR_GEMINI_API_KEY_HERE")
 
 
 def _get_gemini_key() -> str:
@@ -4934,10 +4959,7 @@ def _get_gemini_key() -> str:
     key = st.session_state.get("gemini_key_input", "").strip()
     if key and key != "YOUR_GEMINI_API_KEY_HERE":
         return key
-    try:
-        return st.secrets.get("gemini_api_key", "").strip()
-    except Exception:
-        return ""
+    return _secret("gemini_api_key")
 
 
 def _ac_gemini_extract(prompt: str) -> dict:
