@@ -3395,9 +3395,16 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
     mode = "—" if not key else ("🧪 TEST (sandbox, nothing real)" if key.startswith("dk_test_")
                                 else "🟢 LIVE (real bookings, wallet debited)")
     with st.expander(f"⚙️ Daakly setup — mode: {mode}", expanded=not key):
-        st.text_input("Daakly API key", type="password", key="dk_api_key",
-                      placeholder="dk_test_… (start with a test key)",
-                      help="Or set `daakly_api_key` in Streamlit secrets.")
+        _from_secrets = False
+        try:
+            _from_secrets = bool(st.secrets.get("daakly_api_key", "").strip())
+        except Exception:
+            pass
+        if _from_secrets and not st.session_state.get("dk_api_key", "").strip():
+            st.success("🔐 Key loaded from Streamlit secrets — nothing to enter here.")
+        st.text_input("Override API key (optional)", type="password", key="dk_api_key",
+                      placeholder="Leave blank to use the key from secrets",
+                      help="Only for temporary testing. Overrides `daakly_api_key` in secrets.")
         c1, c2 = st.columns(2)
         with c1:
             st.text_input("Sender name", key="dk_s_name")
@@ -3413,7 +3420,7 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
             st.success(f"Connected: {js}") if s == 200 else st.error(_dk_err(js))
 
     if not key:
-        st.info("Paste your Daakly **test** API key above to begin.")
+        st.info("No Daakly key found. Add `daakly_api_key` to Streamlit secrets (exact name, in quotes) or paste one above.")
         return
 
     with st.expander("🔍 Fetch orders from Zoho", expanded=ss["dk_df"] is None):
