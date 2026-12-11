@@ -3381,6 +3381,7 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
     ss = st.session_state
     ss.setdefault("dk_df", None); ss.setdefault("dk_meta", {})
     ss.setdefault("dk_results", {}); ss.setdefault("dk_quotes", {})
+    ss.setdefault("dk_ver", 0)
 
     ss.setdefault("dk_s_phone", "9429535959")
     ss.setdefault("dk_s_line", "Flat 201, Ashashankar Plaza, Near ICICI bank, Vidyanagar")
@@ -3447,13 +3448,15 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
 
     st.markdown("**Tick the parcels going via India Post**, then set weight, size and service (use real packed weight — India Post surcharges mismatches):")
     edited = st.data_editor(
-        df, hide_index=True, use_container_width=True, key="dk_editor",
+        df, hide_index=True, use_container_width=True, key=f"dk_editor_{ss['dk_ver']}",
         column_config={
             "✓ India Post": st.column_config.CheckboxColumn(
                 width="small", help="Tick only the parcels going via India Post"),
             "Order #": st.column_config.TextColumn(disabled=True),
-            "Courier": st.column_config.TextColumn(disabled=True, width="small",
-                                                   help="Saved courier preference (POS = India Post)"),
+            "Courier": st.column_config.SelectboxColumn(
+                options=COURIER_CODES, width="small",
+                help="Preferred courier for this customer (POS = India Post). "
+                     "Saved to Customer Prefs when you book or click Save."),
             "Name": st.column_config.TextColumn(disabled=True),
             "Address": st.column_config.TextColumn(disabled=True, width="large"),
             "City/State": st.column_config.TextColumn(disabled=True),
@@ -3461,6 +3464,28 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
             "Service": st.column_config.SelectboxColumn(options=["business_parcel", "speed_post"]),
         })
     sel = edited[edited["✓ India Post"]]
+
+    # ── Courier preference helpers ───────────────────────────────────────────
+    def _dk_pref_records(frame, force_pos=False):
+        return [{"phone": _dk_phone(r["Phone"]), "name": str(r["Name"]).strip(),
+                 "courier": "POS" if force_pos else str(r["Courier"]).strip().upper(),
+                 "order_id": str(r["Order #"]).strip()}
+                for _, r in frame.iterrows()
+                if force_pos or str(r["Courier"]).strip()]
+
+    pc1, pc2 = st.columns(2)
+    with pc1:
+        if st.button("☑️ Tick all rows with Courier = POS", use_container_width=True):
+            nd = edited.copy()
+            nd["✓ India Post"] = nd["Courier"].astype(str).str.upper().eq("POS")
+            ss["dk_df"] = nd
+            ss["dk_ver"] += 1
+            st.rerun()
+    with pc2:
+        if st.button("💾 Save courier preferences", use_container_width=True,
+                     help="Saves the Courier column for all rows to Customer Prefs"):
+            n = _db_upsert_prefs_batch(_dk_pref_records(edited))
+            st.success(f"💾 {n} courier preference(s) saved.")
     origin = ss.get("dk_s_pin", "").strip()
 
     def _row_problems(r) -> list:
@@ -3544,6 +3569,10 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
                         break
                 time.sleep(0.3)
                 prog.progress((i + 1) / len(sel))
+            # Remember India Post as these customers' preferred courier
+            _ok = [n for n, v in ss["dk_results"].items() if v.get("consignment")]
+            if _ok:
+                _db_upsert_prefs_batch(_dk_pref_records(sel[sel["Order #"].isin(_ok)], force_pos=True))
 
     # ── Results & labels ─────────────────────────────────────────────────────
     if ss["dk_results"]:
