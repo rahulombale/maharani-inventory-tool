@@ -3585,19 +3585,58 @@ def tab_india_post(auth_ok: bool, dry_run: bool):
         st.download_button("⬇️ Download as CSV", res.to_csv(index=False), "india_post_bookings.csv", "text/csv")
 
         booked = {k: v for k, v in ss["dk_results"].items() if v.get("id")}
-        if booked and st.button("🏷️ Fetch labels"):
-            ss["dk_labels"] = {}
-            for num, v in booked.items():
-                s, js = _dk_call("GET", f"/shipments/{v['id']}/label")
-                if s == 200 and js.get("url"):
-                    try:
-                        ss["dk_labels"][num] = requests.get(js["url"], timeout=30).content
-                    except Exception as e:
-                        st.error(f"{num}: {e}")
-                else:
-                    st.error(f"{num}: {_dk_err(js)}")
-        for num, pdf in (ss.get("dk_labels") or {}).items():
-            st.download_button(f"⬇️ Label {num}", pdf, f"label_{num}.pdf", "application/pdf", key=f"dk_lbl_{num}")
+        def _dk_fetch_pdf(path, method="GET", body=None):
+            st_, js_ = _dk_call(method, path, body)
+            if st_ == 200 and js_.get("url"):
+                return requests.get(js_["url"], timeout=30).content, ""
+            return None, _dk_err(js_)
+
+        def _dk_merge(pdfs: list) -> bytes:
+            import fitz  # PyMuPDF
+            out = fitz.open()
+            for b_ in pdfs:
+                with fitz.open(stream=b_, filetype="pdf") as d_:
+                    out.insert_pdf(d_)
+            data = out.tobytes()
+            out.close()
+            return data
+
+        if booked and st.button("🏷️ Fetch labels (single PDF)", type="primary"):
+            ss["dk_labels"], ss["dk_combined"] = {}, None
+            with st.spinner("Fetching labels…"):
+                ids = [v["id"] for v in booked.values()]
+                parts, err = [], ""
+                if key.startswith("dk_live_"):   # 4-up A4 sheet, max 50 per call
+                    for i in range(0, len(ids), 50):
+                        pdf, err = _dk_fetch_pdf("/shipments/labels", "POST",
+                                                 {"shipment_ids": ids[i:i + 50]})
+                        if pdf is None:
+                            break
+                        parts.append(pdf)
+                if not parts:  # test key, or sheet failed → merge individual labels
+                    if err:
+                        st.warning(f"Label sheet unavailable ({err}) — merging individual labels.")
+                    for num, v in booked.items():
+                        pdf, e_ = _dk_fetch_pdf(f"/shipments/{v['id']}/label")
+                        if pdf is None:
+                            st.error(f"{num}: {e_}")
+                        else:
+                            ss["dk_labels"][num] = pdf
+                            parts.append(pdf)
+                try:
+                    if parts:
+                        ss["dk_combined"] = parts[0] if len(parts) == 1 else _dk_merge(parts)
+                except Exception as e:
+                    st.error(f"Could not merge labels: {e}")
+        if ss.get("dk_combined"):
+            st.download_button(f"⬇️ Download all labels (1 PDF, {len(booked)} parcels)",
+                               ss["dk_combined"], f"india_post_labels_{date.today():%Y%m%d}.pdf",
+                               "application/pdf", type="primary", use_container_width=True)
+        if ss.get("dk_labels"):
+            with st.expander("Individual labels"):
+                for num, pdf in ss["dk_labels"].items():
+                    st.download_button(f"⬇️ Label {num}", pdf, f"label_{num}.pdf",
+                                       "application/pdf", key=f"dk_lbl_{num}")
         st.caption("⚠️ Don't cancel after downloading a label — the postage is not refunded. "
                    "Hand the parcels in at the post office you chose.")
 
@@ -4991,11 +5030,36 @@ def _get_gemini_key() -> str:
     return _secret("gemini_api_key")
 
 
+def _gemini_pick_model(genai, force_refresh: bool = False) -> str:
+    """Pick a currently-available Gemini Flash model for this API key.
+    Override with `gemini_model` in secrets. Result is cached per session."""
+    override = _secret("gemini_model")
+    if override:
+        return override
+    if not force_refresh and st.session_state.get("gemini_model_name"):
+        return st.session_state["gemini_model_name"]
+    cands = []
+    for m in genai.list_models():
+        name = m.name.replace("models/", "")
+        if "generateContent" not in getattr(m, "supported_generation_methods", []):
+            continue
+        if "flash" not in name or any(x in name for x in ("image", "tts", "live", "audio", "thinking", "exp")):
+            continue
+        ver = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+        v = float(ver.group(1)) if ver else 0
+        # prefer: newest version, stable over preview, plain flash over lite
+        cands.append((v, "preview" not in name, "lite" not in name, name))
+    if not cands:
+        raise RuntimeError("No Gemini Flash model available for this API key.")
+    cands.sort(reverse=True)
+    st.session_state["gemini_model_name"] = cands[0][3]
+    return cands[0][3]
+
+
 def _ac_gemini_extract(prompt: str) -> dict:
     """Use Gemini Flash to extract structured item data from a natural language prompt."""
     import google.generativeai as genai
     genai.configure(api_key=_get_gemini_key())
-    model = genai.GenerativeModel("gemini-1.5-flash")
 
     sys_p = r"""You extract inventory item data for Maharani Shrungar (imitation jewellery raw materials, Pune, India).
 Return ONLY valid JSON (no markdown, no explanation):
@@ -5027,7 +5091,14 @@ Rules:
 - Hinglish common: "pack 6 mein dono color ke liye" = pack of 6 for all colors"""
 
     try:
-        r = model.generate_content(f"{sys_p}\n\nInput: {prompt}")
+        model = genai.GenerativeModel(_gemini_pick_model(genai))
+        try:
+            r = model.generate_content(f"{sys_p}\n\nInput: {prompt}")
+        except Exception as e1:
+            if "404" not in str(e1) and "not found" not in str(e1).lower():
+                raise
+            model = genai.GenerativeModel(_gemini_pick_model(genai, force_refresh=True))
+            r = model.generate_content(f"{sys_p}\n\nInput: {prompt}")
         raw = re.sub(r"^```[a-z]*\n?", "", r.text.strip())
         raw = re.sub(r"\n?```$", "", raw)
         d = json.loads(raw)
