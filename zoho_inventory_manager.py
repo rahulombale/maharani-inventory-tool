@@ -3751,7 +3751,7 @@ def main():
             icon="🔬",
         )
 
-    t1, t2, tg, t3, t4, t5, t6, t7, t8, t9, t10, t11 = st.tabs([
+    t1, t2, tg, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12 = st.tabs([
         "📦 Standard Items",
         "🏗️ Composite Packs",
         "🗂️ Item Groups",
@@ -3764,6 +3764,7 @@ def main():
         "⚡ Quick Status Update",
         "🤖 AI Agent",
         "🇮🇳 India Post",
+        "🧠 Claude Agent",
     ])
 
     with t1: tab_standard_items(auth_ok=auth_ok, dry_run=dry_run)
@@ -3778,6 +3779,7 @@ def main():
     with t9: tab_quick_status_update(auth_ok=auth_ok, dry_run=dry_run)
     with t10: tab_ai_agent(auth_ok=auth_ok, dry_run=dry_run)
     with t11: tab_india_post(auth_ok=auth_ok, dry_run=dry_run)
+    with t12: tab_claude_agent(auth_ok=auth_ok, dry_run=dry_run)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3902,6 +3904,22 @@ def tab_item_groups(auth_ok: bool, dry_run: bool):
                     st.error(f"Zoho rejected the grouping: {r['message']}")
     else:
         st.info("Enter all attribute names (or choose a group) to fill options.")
+
+
+def tab_claude_agent(auth_ok: bool, dry_run: bool):
+    """Tool-calling Claude agent (see claude_agent.py). Claude can only read/propose; this app writes after Confirm."""
+    try:
+        import claude_agent
+    except Exception as e:
+        st.error(f"Could not load claude_agent.py: {e}")
+        return
+    tk = {
+        "get_token": get_token, "find_item": find_item, "find_composite": find_composite,
+        "create_item": create_item, "create_composite": create_composite,
+        "search_items_for_group": search_items_for_group, "search_item_groups": search_item_groups,
+        "group_items_api": group_items_api, "gen_sku": _gen_sku, "secret": _secret,
+    }
+    claude_agent.render_agent_tab(tk, auth_ok=auth_ok, dry_run=dry_run)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
