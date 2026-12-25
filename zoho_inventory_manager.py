@@ -3927,20 +3927,43 @@ def tab_item_groups(auth_ok: bool, dry_run: bool):
         st.info("Enter all attribute names (or choose a group) to fill options.")
 
 
+def _transcribe_model(genai) -> str:
+    """Fastest suitable Gemini model for speech-to-text: prefers a Flash-Lite model (no heavy reasoning).
+    Override with `gemini_transcribe_model` in secrets. Cached per session."""
+    override = _secret("gemini_transcribe_model")
+    if override:
+        return override
+    if st.session_state.get("gemini_tx_model"):
+        return st.session_state["gemini_tx_model"]
+    try:
+        names = [m.name.split("/")[-1] for m in genai.list_models()
+                 if "generateContent" in getattr(m, "supported_generation_methods", [])]
+        lite = sorted([n for n in names if "flash-lite" in n and "preview" not in n and "exp" not in n],
+                      reverse=True)
+        if lite:
+            st.session_state["gemini_tx_model"] = lite[0]
+            return lite[0]
+    except Exception:
+        pass
+    return _gemini_pick_model(genai)
+
+
 def _transcribe_audio(audio_bytes: bytes, mime: str = "audio/wav") -> str:
-    """Speech -> text with Gemini (understands English, Hindi, Marathi, Hinglish). Returns transcript or ''."""
+    """Speech -> text with Gemini (English, Hindi, Marathi, Hinglish). Returns transcript."""
     import google.generativeai as genai
     key = _get_gemini_key()
     if not key:
         raise RuntimeError("Dictation needs a Gemini key (sidebar or `gemini_api_key` secret).")
     genai.configure(api_key=key)
-    model = genai.GenerativeModel(_gemini_pick_model(genai))
-    resp = model.generate_content([
-        "Transcribe this voice note exactly as spoken. The speaker is giving instructions to create inventory "
-        "items (item names, colours, prices in rupees, pack sizes) in English, Hindi, Marathi or a mix. "
-        "Write numbers as digits. Return ONLY the transcript, no commentary.",
-        {"mime_type": mime, "data": audio_bytes},
-    ])
+    model = genai.GenerativeModel(_transcribe_model(genai))
+    resp = model.generate_content(
+        ["Transcribe this voice note exactly as spoken. It is an instruction to create inventory items "
+         "(item names, colours, rupee prices, pack sizes) in English, Hindi, Marathi or a mix. "
+         "Numbers as digits. Return ONLY the transcript.",
+         {"mime_type": mime, "data": audio_bytes}],
+        generation_config={"temperature": 0, "max_output_tokens": 600},
+        request_options={"timeout": 40},
+    )
     return (resp.text or "").strip()
 
 
