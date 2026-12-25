@@ -671,6 +671,22 @@ def group_items_api(token: str, variants: list, group_name: str = "", attribute_
     return {"ok": True, "group_id": gid, "message": data.get("message", "Grouped")}
 
 
+def search_items_for_group(token: str, text: str) -> list:
+    """Search standard + composite items. Returns [{id,name,sku,kind,group}] (kind: Standard/Composite)."""
+    out = []
+    for path, key, idk, kind in (("/items", "items", "item_id", "Standard"),
+                                 ("/compositeitems", "composite_items", "composite_item_id", "Composite")):
+        _call_guard()
+        resp = requests.get(f"{API_BASE}{path}",
+                            params={"organization_id": ORG_ID, "search_text": text, "per_page": 100},
+                            headers=_hdrs(token), timeout=15)
+        _tick()
+        for it in resp.json().get(key, []):
+            out.append({"id": str(it.get(idk, "")), "name": it.get("name", ""), "sku": it.get("sku", ""),
+                        "kind": kind, "group": it.get("group_name", "") or ""})
+    return sorted(out, key=lambda r: r["name"].lower())
+
+
 def fetch_salesorders_by_date(token: str, d: date, status: str) -> list:
     """Fetch sales orders for a single calendar date (label tab uses this)."""
     _call_guard()
@@ -3735,9 +3751,10 @@ def main():
             icon="🔬",
         )
 
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11 = st.tabs([
+    t1, t2, tg, t3, t4, t5, t6, t7, t8, t9, t10, t11 = st.tabs([
         "📦 Standard Items",
         "🏗️ Composite Packs",
+        "🗂️ Item Groups",
         "📮 Labels & Shipping",
         "📋 Push Log",
         "🏷️ Barcode Generator",
@@ -3751,6 +3768,7 @@ def main():
 
     with t1: tab_standard_items(auth_ok=auth_ok, dry_run=dry_run)
     with t2: tab_composite_items(auth_ok=auth_ok, dry_run=dry_run)
+    with tg: tab_item_groups(auth_ok=auth_ok, dry_run=dry_run)
     with t3: tab_labels_shipping(auth_ok=auth_ok, dry_run=dry_run)
     with t4: tab_push_log()
     with t5: tab_barcode_generator()
@@ -3760,6 +3778,130 @@ def main():
     with t9: tab_quick_status_update(auth_ok=auth_ok, dry_run=dry_run)
     with t10: tab_ai_agent(auth_ok=auth_ok, dry_run=dry_run)
     with t11: tab_india_post(auth_ok=auth_ok, dry_run=dry_run)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB — ITEM GROUPS (add standard items / composite packs as variants)
+# ══════════════════════════════════════════════════════════════════════════════
+def tab_item_groups(auth_ok: bool, dry_run: bool):
+    st.subheader("Item Groups — add items as variants")
+    st.caption("Select standard items and/or composite packs, name the attributes, fill each item's option, and group them. "
+               "Attribute names are never assumed. Colour options are saved in CAPITALS. An item can be in only one group.")
+    if not auth_ok:
+        st.info("Connect to Zoho in the sidebar first.")
+        return
+    token = get_token()
+    ss = st.session_state
+    ss.setdefault("ig_selected", {})      # id -> {name, sku, kind}
+    ss.setdefault("ig_results", [])
+
+    # 1 ─ search & pick items
+    st.markdown("##### 1. Find items")
+    c1, c2 = st.columns([4, 1])
+    q = c1.text_input("Search (name or SKU)", key="ig_q", placeholder="e.g. Bati Money")
+    if c2.button("🔍 Search", use_container_width=True) and q.strip():
+        try:
+            ss["ig_results"] = search_items_for_group(token, q.strip())
+        except Exception as e:
+            st.error(f"Search failed: {e}")
+    res = ss["ig_results"]
+    if res:
+        df = pd.DataFrame([{"Add": r["id"] in ss["ig_selected"], "Item": r["name"], "Type": r["kind"],
+                            "SKU": r["sku"], "Already in group": r["group"], "_id": r["id"]} for r in res])
+        ed = st.data_editor(df, hide_index=True, use_container_width=True, key="ig_pick",
+                            column_config={"_id": None, "Add": st.column_config.CheckboxColumn("Add")},
+                            disabled=["Item", "Type", "SKU", "Already in group"])
+        if st.button("➕ Add ticked items to selection"):
+            by_id = {r["id"]: r for r in res}
+            for _, row in ed.iterrows():
+                if row["Add"]:
+                    r = by_id[row["_id"]]
+                    ss["ig_selected"].setdefault(r["id"], {"name": r["name"], "sku": r["sku"], "kind": r["kind"],
+                                                           "group": r["group"], "o1": "", "o2": "", "o3": ""})
+            st.rerun()
+    elif q:
+        st.caption("No results yet — press Search.")
+
+    sel = ss["ig_selected"]
+    if not sel:
+        return
+
+    # 2 ─ group target + attributes
+    st.markdown("##### 2. Group & attributes")
+    mode = st.radio("Target", ["Create a new group", "Add to an existing group"], horizontal=True, key="ig_mode")
+    attr_names, gid, gname, unit = [], "", "", "nos"
+    if mode == "Create a new group":
+        gname = st.text_input("Group name *", key="ig_gname")
+        unit = st.text_input("Unit", value="nos", key="ig_unit")
+        n_attr = st.radio("Number of attributes", [1, 2, 3], index=1, horizontal=True, key="ig_nattr")
+        cols = st.columns(n_attr)
+        for i in range(n_attr):
+            attr_names.append(cols[i].text_input(f"Attribute {i+1} name *", key=f"ig_attr{i}",
+                                                 placeholder="type the attribute name").strip())
+    else:
+        gq = st.text_input("Search existing group", key="ig_gq")
+        matches = search_item_groups(token, gq.strip()) if gq.strip() else []
+        if matches:
+            pick = st.selectbox("Group", range(len(matches)), key="ig_gpick",
+                                format_func=lambda i: f"{matches[i][1]}  ({', '.join(matches[i][2])})")
+            gid, gname, attr_names = matches[pick][0], matches[pick][1], list(matches[pick][2])
+            st.caption(f"Attributes of this group (fixed): {', '.join(attr_names)}")
+        elif gq.strip():
+            st.warning("No group found.")
+
+    # 3 ─ options per item
+    st.markdown("##### 3. Options for each item")
+    if attr_names and all(attr_names):
+        rows = [{"Item": v["name"], "Type": v["kind"], "_id": k,
+                 **{a: v.get(f"o{i+1}", "") for i, a in enumerate(attr_names)}} for k, v in sel.items()]
+        cfg = {"_id": None}
+        ed2 = st.data_editor(pd.DataFrame(rows), hide_index=True, use_container_width=True, key="ig_opts",
+                             column_config=cfg, disabled=["Item", "Type"])
+        colour_idx = [i for i, a in enumerate(attr_names) if a.strip().lower() in ("color", "colour")]
+        variants, problems = [], []
+        seen = set()
+        for _, r in ed2.iterrows():
+            opts = []
+            for i, a in enumerate(attr_names):
+                o = str(r[a] or "").strip()
+                if i in colour_idx:
+                    o = o.upper()
+                opts.append(o)
+            if any(not o for o in opts):
+                problems.append(f"{r['Item']}: fill every option.")
+            if tuple(o.lower() for o in opts) in seen:
+                problems.append(f"{r['Item']}: duplicate option combination {opts}.")
+            seen.add(tuple(o.lower() for o in opts))
+            if sel[r["_id"]].get("group") and mode == "Create a new group":
+                problems.append(f"{r['Item']} is already in group “{sel[r['_id']]['group']}”.")
+            variants.append({"item_id": r["_id"], "options": opts})
+            for i in range(len(attr_names)):
+                sel[r["_id"]][f"o{i+1}"] = str(r[attr_names[i]] or "")
+        if mode == "Create a new group" and not gname.strip():
+            problems.append("Group name is required.")
+        if colour_idx:
+            st.caption("Colour options will be saved in CAPITALS: " + ", ".join(sorted({v["options"][colour_idx[0]] for v in variants if v["options"][colour_idx[0]]})))
+        for p_ in problems:
+            st.error(p_)
+
+        b1, b2 = st.columns(2)
+        if b1.button("🗑️ Clear selection"):
+            ss["ig_selected"] = {}
+            st.rerun()
+        if b2.button("✅ Create / update group", type="primary", disabled=bool(problems)):
+            if dry_run:
+                st.success(f"🔬 Dry run: would group {len(variants)} items into “{gname}” with {attr_names}.")
+            else:
+                r = group_items_api(token, variants, group_name=gname.strip(),
+                                    attribute_names=attr_names if mode == "Create a new group" else None,
+                                    unit=unit or "nos", existing_group_id=gid)
+                if r["ok"]:
+                    st.success(f"Grouped {len(variants)} items in “{gname}” (group id {r['group_id']}).")
+                    ss["ig_selected"] = {}
+                else:
+                    st.error(f"Zoho rejected the grouping: {r['message']}")
+    else:
+        st.info("Enter all attribute names (or choose a group) to fill options.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
