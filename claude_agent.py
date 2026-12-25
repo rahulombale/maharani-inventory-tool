@@ -482,8 +482,12 @@ def render_agent_tab(tk, auth_ok: bool, dry_run: bool):
                 for e in errs:
                     st.error(e)
             else:
-                with st.spinner("Creating in Zoho..."):
-                    results = execute_plan(tk, out, dry_run)
+                try:
+                    with st.spinner("Creating in Zoho..."):
+                        results = execute_plan(tk, out, dry_run)
+                except Exception as e:
+                    st.error(f"Could not create items: {e}")
+                    st.stop()
                 ss["ca_results"] = results
                 _add_user_turn("", "The user confirmed and the app executed the plan. Results: " + json.dumps(results))
                 ss.pop("ca_plan", None)

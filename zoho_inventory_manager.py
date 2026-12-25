@@ -417,8 +417,13 @@ def save_cfg(cfg: dict):
         )
 
 
+_TOKEN_FAIL: dict = {"until": 0.0}   # back-off after Zoho rate-limits token refresh (retrying extends the block)
+_TOKEN_CACHE: dict = {}      # shared by all sessions of this server process (refresh_token -> (token, expiry))
+
+
 def get_token() -> str:
-    """Return a valid Zoho access token. Caches in session state for 55 min."""
+    """Return a valid Zoho access token. Cached per session AND per server process, because Zoho
+    rate-limits refresh calls (too many sessions refreshing = 'Token refresh failed')."""
     if (st.session_state["token"]
             and time.time() < st.session_state["token_expiry"] - 120):
         return st.session_state["token"]
@@ -431,6 +436,15 @@ def get_token() -> str:
             "Configure credentials in the sidebar → Setup / Re-authorize."
         )
 
+    cached = _TOKEN_CACHE.get(cfg["refresh_token"])
+    if cached and time.time() < cached[1] - 120:
+        st.session_state["token"], st.session_state["token_expiry"] = cached
+        return cached[0]
+
+    if time.time() < _TOKEN_FAIL["until"]:
+        mins = int((_TOKEN_FAIL["until"] - time.time()) // 60) + 1
+        raise ValueError(f"Zoho is rate-limiting token refresh. Not retrying for ~{mins} more min "
+                         "(each retry extends the block). Wait, then reload.")
     resp = requests.post(ZOHO_TOKEN_URL, data={
         "refresh_token": cfg["refresh_token"],
         "client_id":     cfg["client_id"],
@@ -439,10 +453,13 @@ def get_token() -> str:
     }, timeout=15)
     data = resp.json()
     if "access_token" not in data:
+        if "too many requests" in str(data).lower():
+            _TOKEN_FAIL["until"] = time.time() + 15 * 60
         raise ValueError(f"Token refresh failed: {data}")
 
     st.session_state["token"]        = data["access_token"]
     st.session_state["token_expiry"] = time.time() + 3600  # Zoho tokens live 1 hr
+    _TOKEN_CACHE[cfg["refresh_token"]] = (st.session_state["token"], st.session_state["token_expiry"])
     return st.session_state["token"]
 
 
@@ -3792,7 +3809,11 @@ def tab_item_groups(auth_ok: bool, dry_run: bool):
     if not auth_ok:
         st.info("Connect to Zoho in the sidebar first.")
         return
-    token = get_token()
+    try:
+        token = get_token()
+    except Exception as e:
+        st.error(f"Could not get a Zoho token: {e}")
+        return
     ss = st.session_state
     ss.setdefault("ig_selected", {})      # id -> {name, sku, kind}
     ss.setdefault("ig_results", [])
