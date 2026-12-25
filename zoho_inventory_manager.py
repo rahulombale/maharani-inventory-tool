@@ -5232,47 +5232,47 @@ def _ac_validate_plan(d: dict) -> list:
     return errors
 
 
+def _ac_md_table(headers: list, rows: list) -> str:
+    """Markdown table for st.markdown()."""
+    head = "| " + " | ".join(headers) + " |"
+    sep  = "|" + "|".join(["---"] * len(headers)) + "|"
+    body = ["| " + " | ".join(str(c).replace("|", "/") for c in r) + " |" for r in rows]
+    return "\n".join([head, sep] + body)
+
+
 def _ac_format_plan(d: dict) -> str:
-    """Format the full plan summary as markdown text."""
-    lines  = ["📋 **Full Creation Plan:**\n"]
-    attrs  = d.get("attributes", [])
+    """Full plan summary as markdown tables."""
     prices = d.get("attr_prices", {})
     gtype  = d.get("grouping_type", "none")
+    base   = d.get("base_name", "")
 
-    lines.append("**Base items:**")
+    rows = []
     for name in _ac_base_item_names(d):
-        base = d.get("base_name", "")
         attr = name[len(base):].strip() if name.startswith(base) else ""
         px   = prices.get(attr) or prices.get("default") or {
-            "sell": d.get("sell_price", 0), "purchase": d.get("purchase_price", 0)
-        }
-        s_txt = f"sell ₹{px.get('sell',0)}, buy ₹{px.get('purchase',0)}"
-        line  = f"  • **{name}** — {s_txt}, stock {d.get('initial_stock',0)}, reorder {d.get('reorder_point',48)}"
-        if d.get("vendor"):
-            line += f", vendor: {d['vendor']}"
-        lines.append(line)
+            "sell": d.get("sell_price", 0), "purchase": d.get("purchase_price", 0)}
+        rows.append([name, f"₹{px.get('sell',0):g}", f"₹{px.get('purchase',0):g}",
+                     d.get("initial_stock", 0), d.get("reorder_point", 48),
+                     d.get("unit", "nos"), d.get("hsn", ""), d.get("vendor") or "—"])
+    out = ["📋 **Full creation plan**\n", "**1️⃣ Base items** *(created first)*\n",
+           _ac_md_table(["Item", "Sell", "Buy", "Stock", "Reorder", "Unit", "HSN", "Vendor"], rows)]
 
     if d.get("pack_defs"):
-        lines.append("\n**Composites:**")
+        crow = []
         for comp_name, base_name, qty in _ac_composite_defs(d):
-            pk_label = comp_name[len(base_name):].strip()
-            pk       = next((p for p in d["pack_defs"] if p["label"] == pk_label), {})
-            if gtype in ("weight", "length"):
-                s_txt = f"{qty}× base ({pk_label}), sell ₹{pk.get('sell',0)}, buy ₹{pk.get('purchase',0)}"
-            else:
-                s_txt = f"{qty}× {base_name}, sell ₹{pk.get('sell',0)}, buy ₹{pk.get('purchase',0)}"
-            lines.append(f"  • **{comp_name}** — {s_txt}")
+            lbl = comp_name[len(base_name):].strip()
+            pk  = next((p for p in d["pack_defs"] if p["label"] == lbl), {})
+            crow.append([comp_name, f"{qty} × {base_name}", f"₹{pk.get('sell',0):g}",
+                         f"₹{pk.get('purchase',0):g}", "Kit"])
+        out += ["\n**2️⃣ Composite packs** *(created after base items)*\n",
+                _ac_md_table(["Composite", "Contains", "Sell", "Buy", "Type"], crow)]
 
     total = len(_ac_base_item_names(d)) + len(_ac_composite_defs(d))
-    lines.append(f"\n**Total items to create: {total}**")
-
+    out.append(f"\n**Total items to create: {total}** · SKUs are auto-generated")
     errors = _ac_validate_plan(d)
     if errors:
-        lines.append("\n⚠️ **Issues to fix before creating:**")
-        for e in errors:
-            lines.append(f"  ❌ {e}")
-
-    return "\n".join(lines)
+        out.append("\n⚠️ **Fix before creating:**\n" + "\n".join(f"- ❌ {e}" for e in errors))
+    return "\n".join(out)
 
 
 def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> list:
@@ -5293,6 +5293,7 @@ def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> l
 
         payload = {
             "name":               name,
+            "sku":                str(_gen_sku()),
             "rate":               sell,
             "purchase_rate":      buy,
             "unit":               d.get("unit", "nos"),
@@ -5350,15 +5351,16 @@ def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> l
             })
             continue
 
+        # Same shape as Tab 2 (known to work): Kit = item_type "sales"
         payload = {
-            "name":            comp_name,
-            "rate":            sell,
-            "purchase_rate":   buy,
-            "unit":            d.get("unit", "nos"),
-            "hsn_or_sac":      d.get("hsn", "71179090"),
-            "product_type":    "goods",
-            "is_combo_product": True,
-            "composite_item_components": [{"item_id": base_id, "quantity": qty}],
+            "name":          comp_name,
+            "sku":           str(_gen_sku()),
+            "unit":          d.get("unit", "nos"),
+            "rate":          sell,
+            "purchase_rate": buy,
+            "item_type":     "sales",
+            "combo_type":    "kit",
+            "mapped_items":  [{"item_id": base_id, "quantity": float(qty)}],
         }
 
         if dry_run:
@@ -5480,20 +5482,19 @@ def tab_ai_agent(auth_ok: bool, dry_run: bool):
                 return
             st.session_state["ac_data"] = extracted
             d = extracted
-            attrs_str = f" (**{', '.join(d['attributes'])}**)" if d.get("attributes") else ""
-            pack_str  = ""
-            if d.get("grouping_values"):
-                pack_str = f"\n• Packs/groups: **{', '.join(d['grouping_values'])}** ({d.get('grouping_type','')})"
-            sell_warn = " ⚠️ *(not detected)*" if d["sell_price"] == 0 else ""
-            buy_warn  = " *(not detected)*"    if d["purchase_price"] == 0 else ""
-            msg = (
-                f"Here's what I understood:\n\n"
-                f"• Item: **{d['base_name']}**{attrs_str}\n"
-                f"• Sell price: ₹{d['sell_price']}{sell_warn}\n"
-                f"• Purchase price: ₹{d['purchase_price']}{buy_warn}\n"
-                f"• Unit: **{d['unit']}**  •  HSN: **{d['hsn']}**{pack_str}\n\n"
-                f"Does this look right?"
-            )
+            nd = "⚠️ not detected"
+            trows = [
+                ["Item", d["base_name"] or nd],
+                ["Colors / variants", ", ".join(d["attributes"]) or "—"],
+                ["Sell price", f"₹{d['sell_price']:g}" if d["sell_price"] else nd],
+                ["Purchase price", f"₹{d['purchase_price']:g}" if d["purchase_price"] else nd],
+                ["Unit", d["unit"]], ["HSN", d["hsn"]],
+                ["Packs / groups", (", ".join(d["grouping_values"]) + f" ({d.get('grouping_type','')})")
+                 if d.get("grouping_values") else "—"],
+            ]
+            msg = ("Here's what I understood:\n\n"
+                   + _ac_md_table(["Field", "Value"], trows)
+                   + "\n\nDoes this look right?")
             bot(msg)
             st.session_state["ac_state"] = _AC_CONFIRM_BASE
             st.rerun()
@@ -5907,10 +5908,10 @@ def tab_ai_agent(auth_ok: bool, dry_run: bool):
 
                 st.session_state["ac_dupes"] = dupes
                 if dupes:
-                    names_str = "\n".join(f"  • {x['name']}" for x in dupes)
                     bot(
-                        f"Found **{len(dupes)} item(s)** already in Zoho:\n{names_str}\n\n"
-                        "What should I do with these?"
+                        f"Found **{len(dupes)} item(s)** already in Zoho:\n\n"
+                        + _ac_md_table(["Item", "Zoho ID"], [[x["name"], x["item_id"]] for x in dupes])
+                        + "\n\nWhat should I do with these?"
                     )
                     st.session_state["ac_state"] = _AC_HANDLE_DUPES
                 else:
@@ -5964,17 +5965,16 @@ def tab_ai_agent(auth_ok: bool, dry_run: bool):
                 dryruns = [r for r in results if "🔬" in r["status"]]
                 errors  = [r for r in results if "❌" in r["status"]]
 
-                lines = []
-                for r in results:
-                    id_str = f" `{r['item_id']}`" if r.get("item_id") and r["item_id"] not in ("DRY", "") else ""
-                    lines.append(f"{r['status']} **{r['name']}**{id_str}")
+                rrows = [[r["name"], r["status"],
+                          r["item_id"] if r.get("item_id") not in (None, "", "DRY") else "—"]
+                         for r in results]
 
                 summary = (
                     f"{len(created)} created, {len(updated)} updated, "
                     f"{len(skipped)} skipped, {len(errors)} failed"
                     + (f", {len(dryruns)} dry run" if dryruns else "")
                 )
-                bot("\n".join(lines) + f"\n\n**Summary:** {summary}")
+                bot(_ac_md_table(["Item", "Result", "Zoho ID"], rrows) + f"\n\n**Summary:** {summary}")
                 st.session_state["ac_state"] = _AC_DONE
                 st.rerun()
             except Exception as e:
