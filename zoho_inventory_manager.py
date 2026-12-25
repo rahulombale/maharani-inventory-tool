@@ -593,6 +593,84 @@ def update_composite(token: str, comp_id: str, payload: dict) -> dict:
     return data
 
 
+def get_item_basic(token: str, item_id: str) -> dict:
+    """name + sku of an item or composite item (needed in the grouping payload)."""
+    for path, key in ((f"/items/{item_id}", "item"), (f"/compositeitems/{item_id}", "composite_item")):
+        _call_guard()
+        resp = requests.get(f"{API_BASE}{path}", params={"organization_id": ORG_ID},
+                            headers=_hdrs(token), timeout=15)
+        _tick()
+        it = resp.json().get(key)
+        if it:
+            return {"name": it.get("name", ""), "sku": it.get("sku", "")}
+    return {}
+
+
+def search_item_groups(token: str, text: str) -> list:
+    """[(group_id, group_name, [attribute names])] matching text."""
+    _call_guard()
+    resp = requests.get(f"{API_BASE}/itemgroups",
+                        params={"organization_id": ORG_ID, "search_text": text, "per_page": 25},
+                        headers=_hdrs(token), timeout=15)
+    _tick()
+    out = []
+    for g in resp.json().get("itemgroups", []):
+        attrs = [g.get(f"attribute_name{n}") for n in (1, 2, 3) if g.get(f"attribute_name{n}")]
+        out.append((str(g.get("group_id", "")), g.get("group_name", ""), attrs))
+    return out
+
+
+def group_items_api(token: str, variants: list, group_name: str = "", attribute_names: list | None = None,
+                    unit: str = "nos", existing_group_id: str = "") -> dict:
+    """
+    Group existing items as variants (Zoho 'Add Variants to an Item').
+    variants: [{"item_id": str, "options": [opt1, opt2, ...]}]  (options ordered like the group's attributes)
+    New group      -> POST /items/grouping     (group_name + attribute_names + unit)
+    Existing group -> PUT  /items/grouping/{id}
+    Format mirrors the request Zoho's own web app sends (recorded from the UI).
+    Returns {"ok": bool, "group_id": str, "message": str}.
+    """
+    items = []
+    for v in variants:
+        info = get_item_basic(token, v["item_id"])
+        if not info:
+            return {"ok": False, "group_id": "", "message": f"Item {v['item_id']} not found"}
+        row = {"item_id": v["item_id"], "sku": info["sku"], "name": info["name"]}
+        for n in (1, 2, 3):
+            row[f"attribute_option_name{n}"] = v["options"][n - 1] if n <= len(v["options"]) else ""
+            row[f"attribute_option_data{n}"] = ""
+        items.append(row)
+
+    if existing_group_id:
+        payload = {"group_name": group_name, "items": items}
+        method, url = "PUT", f"{API_BASE}/items/grouping/{existing_group_id}"
+    else:
+        payload = {"group_name": group_name, "unit": unit, "items": items}
+        for n, a in enumerate(attribute_names or [], 1):
+            payload[f"attribute_name{n}"] = a
+        method, url = "POST", f"{API_BASE}/items/grouping"
+
+    params = {"organization_id": ORG_ID}
+    _call_guard()
+    r1 = requests.request(method, url, params=params, json=payload, headers=_hdrs(token), timeout=30).json()
+    _tick()
+    data = r1
+    if r1.get("code", 0) != 0:
+        # fall back to the form-encoded format Zoho's web app uses
+        h = _hdrs(token); h["Content-Type"] = "application/x-www-form-urlencoded"
+        _call_guard()
+        r2 = requests.request(method, url, params=params, data={"JSONString": json.dumps(payload)},
+                              headers=h, timeout=30).json()
+        _tick()
+        if r2.get("code", 0) != 0:
+            return {"ok": False, "group_id": "",
+                    "message": f"{r1.get('message', r1)} | form retry: {r2.get('message', r2)}"}
+        data = r2
+    grp = data.get("item_group") or data.get("itemgroup") or data
+    gid = str(grp.get("group_id") or grp.get("item_group_id") or existing_group_id or "")
+    return {"ok": True, "group_id": gid, "message": data.get("message", "Grouped")}
+
+
 def fetch_salesorders_by_date(token: str, d: date, status: str) -> list:
     """Fetch sales orders for a single calendar date (label tab uses this)."""
     _call_guard()
@@ -5151,6 +5229,7 @@ def _ac_build_pack_defs(d: dict):
         elif gtype == "length" and "km" in first.lower():
             first_val = first_val * 1000
         # Append first denomination to base_name
+        d["root_name"] = d["base_name"]          # name without the denomination, for pack names
         d["base_name"] = f"{d['base_name']} {first}".strip()
         # Remaining values become composites
         for label in gvalues[1:]:
@@ -5196,8 +5275,22 @@ def _ac_composite_defs(d: dict) -> list:
         if cover != "all" and base not in cover:
             continue
         for pk in packs:
-            out.append((f"{base} {pk['label']}".strip(), base, pk["qty"]))
+            root = d.get("root_name")
+            if root and d.get("grouping_type") in ("weight", "length") and base.startswith(d.get("base_name", "")):
+                # "Glass Moti White 10gm" + pack "50gm" -> "Glass Moti White 50gm"
+                cname = f"{root}{base[len(d['base_name']):]} {pk['label']}".strip()
+            else:
+                cname = f"{base} {pk['label']}".strip()
+            out.append((cname, base, pk["qty"]))
     return out
+
+
+def _ac_label_of(d: dict, comp_name: str) -> str:
+    """Pack label a composite name ends with (names are no longer base+label for weight packs)."""
+    for pk in d.get("pack_defs", []):
+        if comp_name.endswith(pk["label"]):
+            return pk["label"]
+    return ""
 
 
 def _ac_validate_plan(d: dict) -> list:
@@ -5260,7 +5353,7 @@ def _ac_format_plan(d: dict) -> str:
     if d.get("pack_defs"):
         crow = []
         for comp_name, base_name, qty in _ac_composite_defs(d):
-            lbl = comp_name[len(base_name):].strip()
+            lbl = _ac_label_of(d, comp_name)
             pk  = next((p for p in d["pack_defs"] if p["label"] == lbl), {})
             crow.append([comp_name, f"{qty} × {base_name}", f"₹{pk.get('sell',0):g}",
                          f"₹{pk.get('purchase',0):g}", "Kit"])
@@ -5273,6 +5366,80 @@ def _ac_format_plan(d: dict) -> str:
     if errors:
         out.append("\n⚠️ **Fix before creating:**\n" + "\n".join(f"- ❌ {e}" for e in errors))
     return "\n".join(out)
+
+
+def _ac_group_variants(d: dict, ids: dict) -> list:
+    """
+    Build [{"item_id","name","opts": {"Color": .., "Pack": ..}}] for grouping.
+    ids: item name -> Zoho id (base items + composites that exist in Zoho).
+    Pack option: "Single" for the base item (weight/length: its denomination, e.g. "10gm"),
+    the pack label for composites.
+    """
+    base_name = d.get("base_name", "")
+    gtype     = d.get("grouping_type", "none")
+    gvals     = d.get("grouping_values") or []
+    single    = gvals[0] if gtype in ("weight", "length") and gvals else "Single"
+    split     = bool(d.get("attributes")) and d.get("attribute_handling") == "separate"
+    out = []
+    def color_of(item_base):
+        # item_base = base item name (e.g. "Bati Money Red"); colour = text after base_name
+        return item_base[len(base_name):].strip() if item_base.startswith(base_name) else ""
+    for name in _ac_base_item_names(d):
+        if name in ids:
+            opts = {"Pack": single}
+            if split:
+                opts["Color"] = color_of(name).upper()      # colour options are always CAPITALS
+            out.append({"item_id": ids[name], "name": name, "opts": opts})
+    for comp_name, b_name, _q in _ac_composite_defs(d):
+        if comp_name in ids:
+            lbl = _ac_label_of(d, comp_name)
+            opts = {"Pack": lbl}
+            if split:
+                opts["Color"] = color_of(b_name).upper()    # colour options are always CAPITALS
+            out.append({"item_id": ids[comp_name], "name": comp_name, "opts": opts})
+    return out
+
+
+def _ac_group_problems(d: dict) -> list:
+    """Validation of the grouping choice (before creation)."""
+    g = d.get("group") or {}
+    if g.get("mode", "none") == "none":
+        return []
+    probs = []
+    if not str(g.get("name", "")).strip():
+        probs.append("Group name is required.")
+    _fake = {n: n for n in _ac_base_item_names(d)}
+    _fake.update({c[0]: c[0] for c in _ac_composite_defs(d)})
+    _roles = set()
+    for _v in _ac_group_variants(d, _fake):
+        _roles |= set(_v["opts"])
+    if g["mode"] == "new":
+        if "Color" in _roles and not str(g.get("attr_color", "")).strip():
+            probs.append("Enter the attribute name that holds the colour (e.g. the name you use in Zoho).")
+        if "Pack" in _roles and not str(g.get("attr_pack", "")).strip():
+            probs.append("Enter the attribute name that holds the pack/size option.")
+        _a, _b = str(g.get("attr_color", "")).strip().lower(), str(g.get("attr_pack", "")).strip().lower()
+        if _a and _a == _b:
+            probs.append("Colour and pack attributes must have different names.")
+    else:
+        amap = g.get("attr_map") or []
+        gattrs = g.get("group_attrs") or []
+        if len(amap) != len(gattrs) or any(r not in ("Color", "Pack") for r in amap):
+            probs.append("Map each attribute of the selected group to Color or Pack.")
+        elif set(amap) != _roles:
+            probs.append(f"The group's attributes ({', '.join(gattrs)}) don't match what these items provide "
+                         f"({', '.join(sorted(_roles))}).")
+    seen = set()
+    fake_ids = {n: n for n in _ac_base_item_names(d)}
+    fake_ids.update({c[0]: c[0] for c in _ac_composite_defs(d)})
+    for v in _ac_group_variants(d, fake_ids):
+        key = tuple(sorted(v["opts"].items()))
+        if key in seen:
+            probs.append(f"Two items would have the same variant options: {dict(key)}")
+        seen.add(key)
+    if len(fake_ids) < 2:
+        probs.append("Grouping needs at least 2 items.")
+    return probs
 
 
 def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> list:
@@ -5336,8 +5503,9 @@ def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> l
             results.append({"name": name, "status": f"❌ {e}", "item_id": ""})
 
     # ── STEP 2: Composite items ──────────────────────────────────────────────
+    comp_ids: dict = {}
     for comp_name, base_name, qty in _ac_composite_defs(d):
-        pk_label = comp_name[len(base_name):].strip()
+        pk_label = _ac_label_of(d, comp_name)
         pk       = next((p for p in d.get("pack_defs", []) if p["label"] == pk_label), {})
         sell     = float(pk.get("sell", 0))
         buy      = float(pk.get("purchase", round(sell * 0.6, 2)))
@@ -5371,6 +5539,7 @@ def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> l
             existing_id, _ = find_composite(token, comp_name)
             if existing_id and comp_name not in overwrite_names:
                 results.append({"name": comp_name, "status": "⏭️ Skipped (exists)", "item_id": existing_id})
+                comp_ids[comp_name] = existing_id
                 continue
             if existing_id and comp_name in overwrite_names:
                 r = update_composite(token, existing_id, payload)
@@ -5381,11 +5550,49 @@ def _ac_do_create(token: str, d: dict, overwrite_names: set, dry_run: bool) -> l
                 ci     = r.get("composite_item") or r.get("item") or {}
                 new_id = ci.get("composite_item_id") or ci.get("item_id", "")
                 results.append({"name": comp_name, "status": f"✅ Created ({qty}× base)", "item_id": new_id})
+                comp_ids[comp_name] = new_id or existing_id or ""
             else:
                 results.append({"name": comp_name, "status": f"❌ {r.get('message','Error')}", "item_id": ""})
             time.sleep(0.3)
         except Exception as e:
             results.append({"name": comp_name, "status": f"❌ {e}", "item_id": ""})
+
+    # ── STEP 3: Group as variants (optional) ─────────────────────────────────
+    g = d.get("group") or {}
+    if g.get("mode", "none") != "none":
+        gname = str(g.get("name", "")).strip()
+        label = f"Item group: {gname}"
+        if dry_run:
+            results.append({"name": label, "status": "🔬 Dry run", "item_id": ""})
+            return results
+        ids = {k: v for k, v in id_map.items() if v and v != "DRY"}
+        ids.update({k: v for k, v in comp_ids.items() if v})
+        variants = _ac_group_variants(d, ids)
+        if len(variants) < (1 if g["mode"] == "existing" else 2):
+            results.append({"name": label, "status": "❌ Not enough created items to group", "item_id": ""})
+            return results
+        try:
+            if g["mode"] == "existing":
+                gid = g.get("group_id", "")
+                order = list(g.get("attr_map") or [])       # role of each group attribute, in group order
+                vlist = [{"item_id": v["item_id"], "options": [v["opts"].get(k, "") for k in order]}
+                         for v in variants]
+                res = group_items_api(token, vlist, group_name=gname, existing_group_id=gid)
+            else:
+                names = []
+                if any("Color" in v["opts"] for v in variants):
+                    names.append(str(g.get("attr_color", "")).strip())
+                names.append(str(g.get("attr_pack", "")).strip())
+                vlist = [{"item_id": v["item_id"],
+                          "options": ([v["opts"]["Color"]] if "Color" in v["opts"] else []) + [v["opts"]["Pack"]]}
+                         for v in variants]
+                res = group_items_api(token, vlist, group_name=gname, attribute_names=names,
+                                      unit=d.get("unit", "nos"))
+            results.append({"name": label,
+                            "status": (f"✅ Grouped {len(variants)} variants" if res["ok"] else f"❌ {res['message']}"),
+                            "item_id": res.get("group_id", "")})
+        except Exception as e:
+            results.append({"name": label, "status": f"❌ {e}", "item_id": ""})
 
     return results
 
@@ -5858,6 +6065,63 @@ def tab_ai_agent(auth_ok: bool, dry_run: bool):
     # ══════════════════════════════════════════════════════════════════════════
     if state == _AC_CONFIRM:
         errors = _ac_validate_plan(d)
+
+        # ── Optional: group the items as variants of one item group ─────────
+        with st.expander("🗂️ Group items as variants (website dropdown)", expanded=bool(d.get("group", {}).get("mode", "none") != "none")):
+            g = d.setdefault("group", {"mode": "none"})
+            labels = {"none": "No grouping", "new": "Create a new group", "existing": "Add to an existing group"}
+            g["mode"] = next(k for k, v in labels.items() if v == st.radio(
+                "Grouping", list(labels.values()),
+                index=list(labels).index(g.get("mode", "none")), key="ac_grp_mode", horizontal=True))
+            if g["mode"] == "new":
+                g["name"] = st.text_input("Group name", value=g.get("name") or d.get("base_name", ""), key="ac_grp_name")
+                gc1, gc2 = st.columns(2)
+                _has_colour = bool(d.get("attributes")) and d.get("attribute_handling") == "separate"
+                with gc1:
+                    if _has_colour:
+                        g["attr_color"] = st.text_input("Attribute name for colour *", value=g.get("attr_color", ""),
+                                                        key="ac_grp_ac", placeholder="type the attribute name")
+                with gc2:
+                    g["attr_pack"] = st.text_input("Attribute name for pack / size *", value=g.get("attr_pack", ""),
+                                                   key="ac_grp_ap", placeholder="type the attribute name")
+                st.caption("Attribute names are not assumed - enter exactly what you want in Zoho. "
+                           "Colour options are always saved in CAPITALS.")
+            elif g["mode"] == "existing":
+                q = st.text_input("Search existing group by name", value=g.get("q", d.get("base_name", "")), key="ac_grp_q")
+                g["q"] = q
+                if st.button("🔎 Find group", key="ac_grp_find", disabled=not auth_ok):
+                    try:
+                        g["matches"] = search_item_groups(get_token(), q.strip())
+                    except Exception as e:
+                        st.error(f"Group search failed: {e}")
+                matches = g.get("matches") or []
+                if matches:
+                    pick = st.selectbox("Select group", range(len(matches)), key="ac_grp_pick",
+                                        format_func=lambda i: f"{matches[i][1]}  ·  attributes: {', '.join(matches[i][2])}")
+                    g["group_id"], g["name"], g["group_attrs"] = matches[pick][0], matches[pick][1], matches[pick][2]
+                    st.caption("What does each attribute of this group hold?")
+                    _amap = []
+                    for _i, _a in enumerate(g["group_attrs"]):
+                        _guess = 1 if "colo" in _a.lower() else (2 if ("pack" in _a.lower() or "size" in _a.lower()) else 0)
+                        _opts = ["— choose —", "Color", "Pack"]
+                        _amap.append(st.selectbox(f"Attribute “{_a}” holds", _opts, index=_guess,
+                                                  key=f"ac_grp_map_{g['group_id']}_{_i}"))
+                    g["attr_map"] = _amap
+                else:
+                    g.pop("group_id", None)
+                    st.caption("Search and select the group first.")
+            if g["mode"] != "none":
+                fake = {n: n for n in _ac_base_item_names(d)}
+                fake.update({c[0]: c[0] for c in _ac_composite_defs(d)})
+                prev = _ac_group_variants(d, fake)
+                _cn = (g.get("attr_color") or "Colour") if g["mode"] == "new" else "Colour"
+                _pn = (g.get("attr_pack") or "Pack / size") if g["mode"] == "new" else "Pack / size"
+                st.markdown(_ac_md_table(["Item", _cn, _pn],
+                            [[v["name"], v["opts"].get("Color", "—"), v["opts"].get("Pack", "")] for v in prev]))
+                st.caption("Reuse the group's exact option spellings when adding to an existing group.")
+        errors = errors + _ac_group_problems(d)
+        if d.get("group", {}).get("mode") == "existing" and not d["group"].get("group_id"):
+            errors.append("Select an existing group (or choose another grouping option).")
         total  = len(_ac_base_item_names(d)) + len(_ac_composite_defs(d))
 
         c1, c2, c3 = st.columns(3)
