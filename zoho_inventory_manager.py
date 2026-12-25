@@ -3906,6 +3906,23 @@ def tab_item_groups(auth_ok: bool, dry_run: bool):
         st.info("Enter all attribute names (or choose a group) to fill options.")
 
 
+def _transcribe_audio(audio_bytes: bytes, mime: str = "audio/wav") -> str:
+    """Speech -> text with Gemini (understands English, Hindi, Marathi, Hinglish). Returns transcript or ''."""
+    import google.generativeai as genai
+    key = _get_gemini_key()
+    if not key:
+        raise RuntimeError("Dictation needs a Gemini key (sidebar or `gemini_api_key` secret).")
+    genai.configure(api_key=key)
+    model = genai.GenerativeModel(_gemini_pick_model(genai))
+    resp = model.generate_content([
+        "Transcribe this voice note exactly as spoken. The speaker is giving instructions to create inventory "
+        "items (item names, colours, prices in rupees, pack sizes) in English, Hindi, Marathi or a mix. "
+        "Write numbers as digits. Return ONLY the transcript, no commentary.",
+        {"mime_type": mime, "data": audio_bytes},
+    ])
+    return (resp.text or "").strip()
+
+
 def tab_claude_agent(auth_ok: bool, dry_run: bool):
     """Tool-calling Claude agent (see claude_agent.py). Claude can only read/propose; this app writes after Confirm."""
     try:
@@ -3918,6 +3935,7 @@ def tab_claude_agent(auth_ok: bool, dry_run: bool):
         "create_item": create_item, "create_composite": create_composite,
         "search_items_for_group": search_items_for_group, "search_item_groups": search_item_groups,
         "group_items_api": group_items_api, "gen_sku": _gen_sku, "secret": _secret,
+        "transcribe": _transcribe_audio,
     }
     claude_agent.render_agent_tab(tk, auth_ok=auth_ok, dry_run=dry_run)
 

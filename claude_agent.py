@@ -493,7 +493,35 @@ def render_agent_tab(tk, auth_ok: bool, dry_run: bool):
                     st.error(f"Agent error: {e}")
                 st.rerun()
 
-    prompt = st.chat_input("e.g. Create AD Drop Large in red, green, white, buy 30, sell 55, pack of 12 at 600, and group them")
+    prompt = None
+    if hasattr(st, "audio_input") and tk.get("transcribe"):
+        with st.expander("🎤 Dictate (English / Hindi / Marathi)"):
+            audio = st.audio_input("Record your instruction", key=f"ca_audio_{ss.get('ca_audio_n', 0)}")
+            if audio is not None:
+                data = audio.getvalue()
+                sig = hash(data)
+                if ss.get("ca_audio_sig") != sig:
+                    with st.spinner("Transcribing..."):
+                        try:
+                            ss["ca_transcript"] = tk["transcribe"](data, getattr(audio, "type", None) or "audio/wav")
+                            ss["ca_audio_sig"] = sig
+                        except Exception as e:
+                            st.error(f"Transcription failed: {e}")
+            if ss.get("ca_transcript"):
+                txt = st.text_area("Check / fix what I heard, then send", value=ss["ca_transcript"], key="ca_tx_edit")
+                c1, c2 = st.columns(2)
+                if c1.button("Send ↗", key="ca_tx_send") and txt.strip():
+                    prompt = txt.strip()
+                    ss.pop("ca_transcript", None)
+                    ss["ca_audio_n"] = ss.get("ca_audio_n", 0) + 1
+                    ss.pop("ca_audio_sig", None)
+                if c2.button("Discard", key="ca_tx_drop"):
+                    ss.pop("ca_transcript", None)
+                    ss["ca_audio_n"] = ss.get("ca_audio_n", 0) + 1
+                    ss.pop("ca_audio_sig", None)
+                    st.rerun()
+    typed = st.chat_input("e.g. Create AD Drop Large in red, green, white, buy 30, sell 55, pack of 12 at 600, and group them")
+    prompt = prompt or typed
     if prompt:
         ss.pop("ca_results", None)
         if ss.get("ca_plan"):
