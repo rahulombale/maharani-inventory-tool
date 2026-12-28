@@ -4663,8 +4663,8 @@ def _ri_sales_sync_panel(token_fn):
                     else:
                         cmap = sales_sync.ensure_composites(tk, token_fn(), rows)
                         dem = sales_sync.build_demand(rows, cmap, int(days), cap=cap)
-                        ss["ri_csv_sales"] = {k: v["units"] for k, v in dem.items()}
-                        ss["ri_csv_days"] = int(days)
+                        ss["ri_sync_sales"] = {k: v["units"] for k, v in dem.items()}
+                        ss["ri_sync_days_used"] = int(days)  # not a widget key (widget keys can't be assigned after creation)
                         ss["ri_demand_meta"] = dem
                         ss["ri_incoming"] = {}      # open-PO read postponed (needs purchaseorders.READ scope)
                         st.success(f"Demand ready for {len(dem)} items. Now click 'Fetch Stock Data' below / scroll to the ranking.")
@@ -4868,6 +4868,9 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
     min_buffer        = int(st.session_state.get("ri_min_buffer",  20))
     csv_sales         = st.session_state.get("ri_csv_sales")
     csv_days          = int(st.session_state.get("ri_csv_days",    30))
+    if st.session_state.get("ri_sync_sales"):           # synced Zoho demand wins over a CSV upload
+        csv_sales = st.session_state["ri_sync_sales"]
+        csv_days  = int(st.session_state.get("ri_sync_days_used", 30))
     item_vendor_cache = st.session_state.get("ri_item_vendor_cache") or {}
     vendor_lead_times = {n: v["lead_time"] for n, v in vendors_cache.items()}
 
