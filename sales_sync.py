@@ -197,6 +197,7 @@ def ensure_composites(tk, token: str, rows: list) -> dict:
     sold_ids = {r["ItemID"] for r in rows}
     cmap = load_comp_map(tk)
     comp_ids = list_composite_ids(tk, token)
+    tk["session"]["ri_comp_ids"] = set(comp_ids)      # lets the report hide packs (reorder is on base items)
     missing = [c for c in sold_ids if c in comp_ids and c not in cmap]
     new = []
     for c in missing[:60]:

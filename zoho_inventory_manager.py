@@ -4622,6 +4622,135 @@ def _ri_sync_tk() -> dict:
     }
 
 
+
+_RI_NEW_HEADERS = ["ItemID", "Name", "LaunchDate"]
+
+
+def _ri_new_items_load() -> dict:
+    """item_id -> launch date (iso). Google Sheet 'ri_new_items' if configured, else session only."""
+    ss = st.session_state
+    if ss.get("ri_new_items") is not None:
+        return ss["ri_new_items"]
+    out: dict = {}
+    if _gs_configured():
+        try:
+            sh = _gs_client().open_by_key(st.secrets["google_sheets"]["sheet_id"])
+            try:
+                ws = sh.worksheet("ri_new_items")
+            except Exception:
+                ws = sh.add_worksheet("ri_new_items", rows=200, cols=3)
+                ws.append_row(_RI_NEW_HEADERS)
+            for r in ws.get_all_records():
+                if r.get("ItemID") and r.get("LaunchDate"):
+                    out[str(r["ItemID"])] = str(r["LaunchDate"])
+        except Exception:
+            pass
+    ss["ri_new_items"] = out
+    return out
+
+
+def _ri_new_items_save(mapping: dict, names: dict):
+    st.session_state["ri_new_items"] = mapping
+    if not _gs_configured():
+        return
+    sh = _gs_client().open_by_key(st.secrets["google_sheets"]["sheet_id"])
+    try:
+        ws = sh.worksheet("ri_new_items")
+    except Exception:
+        ws = sh.add_worksheet("ri_new_items", rows=200, cols=3)
+    ws.clear()
+    ws.append_rows([_RI_NEW_HEADERS] + [[k, names.get(k, ""), v] for k, v in mapping.items()],
+                   value_input_option="RAW")
+
+
+def _ri_simple_order_list(df: pd.DataFrame, vendor_lead_times: dict, lead_time: int, safety_days: int):
+    """Simple view: which BASE items to order, how many, and how urgent."""
+    st.markdown("### 🛒 What to order")
+    if "Vel/Day" not in df.columns:
+        st.info("To see the order list, sync sales first: open **☁️ Sync sales from Zoho** above -> "
+                "Sync new orders -> Use synced data for restock -> Fetch Stock Data.")
+        return
+    meta = st.session_state.get("ri_demand_meta") or {}
+    window = int(st.session_state.get("ri_sync_days_used", 30))
+    new_map = _ri_new_items_load()
+    names_by_id = {str(r["_item_id"]): r["Item Name"] for _, r in df.iterrows()}
+
+    with st.expander(f"🆕 New items - tell me how many days they have been selling"
+                     + (f" ({len(new_map)} saved)" if new_map else "")):
+        st.caption("A new item has not had a full window of sales yet, so its speed looks too low. "
+                   "Enter how many days it has been on sale and I will divide by that instead.")
+        today = date.today()
+        cur = pd.DataFrame([{"Item": names_by_id[i], "Days selling": (today - date.fromisoformat(d)).days + 1}
+                            for i, d in new_map.items() if i in names_by_id])
+        if cur.empty:
+            cur = pd.DataFrame({"Item": pd.Series(dtype="str"), "Days selling": pd.Series(dtype="int")})
+        ed = st.data_editor(
+            cur, num_rows="dynamic", hide_index=True, use_container_width=True, key="ri_new_editor",
+            column_config={
+                "Item": st.column_config.SelectboxColumn("Item", options=sorted(names_by_id.values()), required=True),
+                "Days selling": st.column_config.NumberColumn("Days selling", min_value=1, max_value=max(window - 1, 1),
+                                                              step=1, required=True)})
+        if st.button("💾 Save new items", key="ri_new_save"):
+            id_by_name = {v: k for k, v in names_by_id.items()}
+            mapping = {id_by_name[r["Item"]]: (today - timedelta(days=int(r["Days selling"]) - 1)).isoformat()
+                       for _, r in ed.dropna().iterrows() if r["Item"] in id_by_name}
+            try:
+                _ri_new_items_save(mapping, names_by_id)
+                st.success(f"Saved {len(mapping)} new item(s).")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Could not save: {e}")
+
+    cover = st.slider("Stock up to how many days of sales?", 7, 60, 21, key="ri_cover_days",
+                      help="When an item is ordered, order enough to last this many days.")
+    rows = []
+    for _, r in df.iterrows():
+        vel = float(r.get("Vel/Day") or 0)
+        if vel <= 0:
+            continue
+        iid_ = str(r.get("_item_id", ""))
+        new_note = ""
+        if iid_ in new_map:
+            sold_days = (date.today() - date.fromisoformat(new_map[iid_])).days + 1
+            if sold_days < window:
+                vel = vel * window / max(sold_days, 3)          # units / days actually on sale (min 3)
+                new_note = f"New item ({sold_days} days)"
+        stock = float(r["Stock"])
+        lead = int(vendor_lead_times.get(r.get("Vendor", ""), lead_time))
+        trigger = lead + safety_days                     # order when stock lasts less than this many days
+        days_left = stock / vel
+        if days_left > trigger + 7:
+            continue
+        qty = vel * cover - stock
+        qty = int(qty) + (1 if qty > int(qty) else 0)
+        if qty <= 0:
+            continue
+        m = meta.get(str(r.get("_item_id", ""))) or {}
+        rows.append({
+            "Urgency":   "🔴 Order now" if days_left <= trigger else "🟡 This week",
+            "Item":      r["Item Name"],
+            "Vendor":    r.get("Vendor", "") or "",
+            "In stock":  int(stock),
+            "Sells/day": round(vel, 1),
+            "Lasts (days)": round(days_left, 1),
+            "Order qty": qty,
+            "Note":      new_note or ("Sales are spiky - order less" if m.get("xyz") == "Z"
+                                      else ("Top seller" if m.get("abc") == "A" else "")),
+            "_d": days_left,
+        })
+    if not rows:
+        st.success("Nothing to order right now - every selling item has enough stock.")
+        return
+    out = pd.DataFrame(rows)
+    out["_u"] = (out["Urgency"] != "🔴 Order now").astype(int)       # 0 = order now, 1 = this week
+    out = out.sort_values(["_u", "_d"]).drop(columns=["_u", "_d"])
+    n_now = int((out["Urgency"] == "🔴 Order now").sum())
+    st.caption(f"{n_now} to order now, {len(out) - n_now} this week. Pack items are not listed - orders are for base items only.")
+    st.dataframe(out, hide_index=True, use_container_width=True)
+    st.download_button("⬇️ Download order list (CSV)", out.sort_values(["Vendor", "Lasts (days)"]).to_csv(index=False),
+                       file_name="order_list.csv", mime="text/csv", key="ri_order_dl")
+
+
 def _ri_sales_sync_panel(token_fn):
     """☁️ Pull sales straight from Zoho (no CSV). Feeds the same velocity logic as the CSV upload."""
     try:
@@ -4874,8 +5003,11 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
     item_vendor_cache = st.session_state.get("ri_item_vendor_cache") or {}
     vendor_lead_times = {n: v["lead_time"] for n, v in vendors_cache.items()}
 
+    _comp_ids = {str(x) for x in (st.session_state.get("ri_comp_ids") or set())}
+    _items_base = [i for i in ri_cache["items"]
+                   if not i.get("is_combo_product") and str(i.get("item_id", "")) not in _comp_ids]
     df = _ri_compute(
-        ri_cache["items"], lead_time, safety_days,
+        _items_base, lead_time, safety_days,
         csv_sales=csv_sales, csv_days=csv_days, min_buffer=min_buffer,
         item_vendor_map=item_vendor_cache,
         vendor_lead_times=vendor_lead_times,
@@ -4898,6 +5030,11 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
         _cov = (df["Incoming"] > 0) & (df["Position"] >= df["Sugg.Reorder"].astype(float)) \
                & df["Status"].isin(["🔴 Critical", "🟡 Watch"])
         df.loc[_cov, "Status"] = "📦 On order"
+
+    _ri_simple_order_list(df, vendor_lead_times, lead_time, safety_days)
+    if not st.toggle("🔧 Show detailed table (advanced)", value=False, key="ri_show_detail"):
+        return
+    st.divider()
 
     # ── Summary metrics ────────────────────────────────────────────────────────
     n_critical = int((df["Status"] == "🔴 Critical").sum())
