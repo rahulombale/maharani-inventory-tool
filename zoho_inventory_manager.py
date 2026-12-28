@@ -4611,6 +4611,72 @@ def _ri_delete_vendor(name: str) -> None:
     st.session_state["ri_item_vendor_cache"] = iv
 
 
+
+def _ri_sync_tk() -> dict:
+    """Toolkit for sales_sync.py (keeps that module independent of this file)."""
+    def _gs_open():
+        return _gs_client().open_by_key(st.secrets["google_sheets"]["sheet_id"])
+    return {
+        "api_base": API_BASE, "org_id": ORG_ID, "hdrs": _hdrs, "call_guard": _call_guard, "tick": _tick,
+        "gs_ready": _gs_configured, "gs_open": _gs_open, "session": st.session_state,
+    }
+
+
+def _ri_sales_sync_panel(token_fn):
+    """☁️ Pull sales straight from Zoho (no CSV). Feeds the same velocity logic as the CSV upload."""
+    try:
+        import sales_sync
+    except Exception as e:
+        st.error(f"Could not load sales_sync.py: {e}")
+        return
+    ss = st.session_state
+    with st.expander("☁️ Sync sales from Zoho (no CSV needed)", expanded=False):
+        st.caption("First run: fetches your recent orders in batches (resumable). After that only NEW orders are fetched. "
+                   "Packs are converted into base-item demand, and one-off spikes are capped.")
+        c1, c2, c3 = st.columns([1, 1, 1])
+        days = c1.selectbox("Demand window", [30, 60, 90], index=0, key="ri_sync_days")
+        cap = c2.toggle("Cap spikes", value=True, key="ri_sync_cap",
+                        help="Each day is capped at 4x that item's typical sales day, so a viral day or one bulk order "
+                             "doesn't inflate the reorder point.")
+        batch = c3.number_input("Orders per click", 20, 300, 120, 20, key="ri_sync_batch")
+        b1, b2 = st.columns(2)
+        run_sync = b1.button("🔄 Sync new orders", key="ri_sync_go", type="primary")
+        run_calc = b2.button("📈 Use synced data for restock", key="ri_sync_calc")
+        tk = _ri_sync_tk()
+        try:
+            if run_sync:
+                bar = st.progress(0.0, "Starting...")
+                res = sales_sync.sync_orders(tk, token_fn(), date.today() - timedelta(days=int(days)),
+                                             limit=int(batch), progress=lambda f, t: bar.progress(min(f, 1.0), t))
+                bar.empty()
+                st.success(f"Fetched {res['fetched']} orders ({res['lines_saved']} lines). "
+                           f"{res['remaining']} still to fetch" + (" - click again to continue." if res["remaining"] else "."))
+                if res["stopped"]:
+                    st.warning(f"Paused: {res['stopped']}")
+                if res["errors"]:
+                    st.warning(f"{res['errors']} orders failed and will be retried next time.")
+            if run_calc:
+                with st.spinner("Calculating demand..."):
+                    rows = sales_sync.load_store(tk)
+                    if not rows:
+                        st.warning("No synced orders yet - click 'Sync new orders' first.")
+                    else:
+                        cmap = sales_sync.ensure_composites(tk, token_fn(), rows)
+                        dem = sales_sync.build_demand(rows, cmap, int(days), cap=cap)
+                        ss["ri_csv_sales"] = {k: v["units"] for k, v in dem.items()}
+                        ss["ri_csv_days"] = int(days)
+                        ss["ri_demand_meta"] = dem
+                        try:
+                            ss["ri_incoming"] = sales_sync.fetch_incoming(tk, token_fn())
+                        except Exception as e:
+                            ss["ri_incoming"] = {}
+                            st.warning(f"Could not read open purchase orders: {e}")
+                        st.success(f"Demand ready for {len(dem)} items "
+                                   f"({len(ss.get('ri_incoming') or {})} items on open POs). Scroll down for the ranking.")
+        except Exception as e:
+            st.error(f"Sync failed: {e}")
+
+
 def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
     st.subheader("📊 Restock Intelligence")
 
@@ -4772,6 +4838,8 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
                         use_container_width=True, hide_index=True,
                     )
 
+    _ri_sales_sync_panel(get_token)
+
     # ── Fetch ─────────────────────────────────────────────────────────────────
     fc1, fc2 = st.columns([2, 5])
     with fc1:
@@ -4818,6 +4886,20 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
     if df.empty:
         st.info("No active items found in Zoho Inventory.")
         return
+
+    # ── Synced-demand enrichment: ABC / XYZ, spike-adjusted, incoming PO, inventory position ──
+    _meta = st.session_state.get("ri_demand_meta") or {}
+    _inc  = st.session_state.get("ri_incoming") or {}
+    if _meta or _inc:
+        df["ABC"]      = df["_item_id"].map(lambda i: (_meta.get(str(i)) or {}).get("abc", ""))
+        df["XYZ"]      = df["_item_id"].map(lambda i: (_meta.get(str(i)) or {}).get("xyz", ""))
+        df["Raw Sold"] = df["_item_id"].map(lambda i: (_meta.get(str(i)) or {}).get("raw", 0.0))
+        df["Incoming"] = df["_item_id"].map(lambda i: float(_inc.get(str(i), 0.0)))
+        df["Position"] = df["Stock"].astype(float) + df["Incoming"] - df["Pending Ord."].astype(float)
+        # items whose position already covers the suggested reorder level are "on order"
+        _cov = (df["Incoming"] > 0) & (df["Position"] >= df["Sugg.Reorder"].astype(float)) \
+               & df["Status"].isin(["🔴 Critical", "🟡 Watch"])
+        df.loc[_cov, "Status"] = "📦 On order"
 
     # ── Summary metrics ────────────────────────────────────────────────────────
     n_critical = int((df["Status"] == "🔴 Critical").sum())
