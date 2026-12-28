@@ -4666,13 +4666,8 @@ def _ri_sales_sync_panel(token_fn):
                         ss["ri_csv_sales"] = {k: v["units"] for k, v in dem.items()}
                         ss["ri_csv_days"] = int(days)
                         ss["ri_demand_meta"] = dem
-                        try:
-                            ss["ri_incoming"] = sales_sync.fetch_incoming(tk, token_fn())
-                        except Exception as e:
-                            ss["ri_incoming"] = {}
-                            st.warning(f"Could not read open purchase orders: {e}")
-                        st.success(f"Demand ready for {len(dem)} items "
-                                   f"({len(ss.get('ri_incoming') or {})} items on open POs). Scroll down for the ranking.")
+                        ss["ri_incoming"] = {}      # open-PO read postponed (needs purchaseorders.READ scope)
+                        st.success(f"Demand ready for {len(dem)} items. Now click 'Fetch Stock Data' below / scroll to the ranking.")
         except Exception as e:
             st.error(f"Sync failed: {e}")
 
