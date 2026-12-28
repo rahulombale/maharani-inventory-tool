@@ -4949,6 +4949,16 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
     view_cols     = ["Hide?", "Vendor"] + [
         c for c in disp.columns if not c.startswith("_") and c not in editable_cols
     ]
+    # ABC / XYZ right next to the item name (easy to see), hide empty PO columns
+    if "ABC" in view_cols:
+        view_cols = [c for c in view_cols if c not in ("ABC", "XYZ")]
+        _i = view_cols.index("Item Name") + 1 if "Item Name" in view_cols else len(view_cols)
+        view_cols[_i:_i] = ["ABC", "XYZ"]
+        if not (st.session_state.get("ri_incoming") or {}):
+            view_cols = [c for c in view_cols if c not in ("Incoming", "Position")]
+    else:
+        st.info("ABC / XYZ classes appear after you sync: open **☁️ Sync sales from Zoho** above → "
+                "**Sync new orders** → **Use synced data for restock**, then Fetch Stock Data again.")
     disabled_cols = [c for c in view_cols if c not in editable_cols]
 
     col_cfg: dict = {
@@ -4968,6 +4978,10 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
         "Sugg.Reorder": st.column_config.NumberColumn("Sugg.Reorder",  width=110),
         "Priority":     st.column_config.NumberColumn("Priority",       width=80),
     }
+    if "ABC" in df.columns:
+        col_cfg["ABC"] = st.column_config.TextColumn("ABC", width=50, help="A = top 80% of revenue, B = next 15%, C = last 5%")
+        col_cfg["XYZ"] = st.column_config.TextColumn("XYZ", width=50, help="X steady, Y uneven, Z erratic weekly sales")
+        col_cfg["Raw Sold"] = st.column_config.NumberColumn("Raw Sold", width=80, help="Units sold before the spike cap")
     if csv_sales:
         col_cfg["Vel/Day"]   = st.column_config.NumberColumn("Vel/Day",  width=80)
         col_cfg["Days Left"] = st.column_config.TextColumn("Days Left",  width=80)
