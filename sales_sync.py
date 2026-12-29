@@ -192,25 +192,37 @@ def sync_orders(tk, token: str, since: date, limit: int = 120, progress=None) ->
             "errors": errors, "stopped": stopped, "lines_saved": len(new_rows)}
 
 
-def ensure_composites(tk, token: str, rows: list) -> dict:
-    """Make sure the component map exists for every composite that appears in `rows`."""
+def ensure_composites(tk, token: str, rows: list, max_fetch: int = 250, progress=None) -> dict:
+    """
+    Make sure the component map exists for every composite pack that appears in `rows`.
+    Fetches up to `max_fetch` unmapped packs per call (click again if some remain; progress is saved).
+    Also records all pack ids in session 'ri_comp_ids' and the unmapped count in 'ri_comp_unmapped'.
+    """
     sold_ids = {r["ItemID"] for r in rows}
     cmap = load_comp_map(tk)
     comp_ids = list_composite_ids(tk, token)
-    tk["session"]["ri_comp_ids"] = set(comp_ids)      # lets the report hide packs (reorder is on base items)
     missing = [c for c in sold_ids if c in comp_ids and c not in cmap]
     new = []
-    for c in missing[:60]:
-        new += fetch_composite_components(tk, token, c)
+    for i, c in enumerate(missing[:max_fetch], 1):
+        try:
+            rows_c = fetch_composite_components(tk, token, c)
+        except RuntimeError:
+            break                                   # rate-limit guard: keep what we have, user clicks again
+        if rows_c:
+            new += rows_c
+        if progress:
+            progress(i / max(min(len(missing), max_fetch), 1), f"mapping packs {i}/{min(len(missing), max_fetch)}")
         time.sleep(0.15)
     save_comp_rows(tk, new)
     for c, b, q in new:
         cmap.setdefault(c, []).append((b, q))
+    tk["session"]["ri_comp_ids"] = set(comp_ids) | set(cmap.keys())
+    tk["session"]["ri_comp_unmapped"] = len([c for c in sold_ids if c in comp_ids and c not in cmap])
     return cmap
 
 
 # ───────────────────────── analytics (pure functions) ─────────────────────────
-def daily_base_demand(rows: list, comp_map: dict, since: date) -> tuple:
+def daily_base_demand(rows: list, comp_map: dict, since: date, skip_ids: set | None = None) -> tuple:
     """
     Expand packs into base units. Returns (per_item_daily, per_item_amount, names)
       per_item_daily[item_id][date_str] = units
@@ -223,6 +235,8 @@ def daily_base_demand(rows: list, comp_map: dict, since: date) -> tuple:
         if r["Date"] < since.isoformat():
             continue
         comps = comp_map.get(r["ItemID"])
+        if not comps and skip_ids and r["ItemID"] in skip_ids:
+            continue                      # a pack we couldn't map yet: never count it as its own stock item
         if comps:
             share = r["Amount"] / len(comps)
             for base_id, q in comps:
@@ -260,14 +274,14 @@ def weekly_cv(daily_for_item: dict, since: date, days: int) -> float:
 
 
 def build_demand(rows: list, comp_map: dict, days: int, today: date | None = None,
-                 cap: bool = True, cap_factor: float = 4.0) -> dict:
+                 cap: bool = True, cap_factor: float = 4.0, comp_ids: set | None = None) -> dict:
     """
     Returns {item_id: {"units": float (spike-capped if cap), "raw": float, "amount": float,
                        "xyz": "X|Y|Z", "abc": "A|B|C"}} for the last `days` days.
     """
     today = today or date.today()
     since = today - timedelta(days=days)
-    daily, amount, _ = daily_base_demand(rows, comp_map, since)
+    daily, amount, _ = daily_base_demand(rows, comp_map, since, comp_ids)
     out = {}
     for iid, d in daily.items():
         capped, raw = cap_spikes(d, cap_factor) if cap else (sum(d.values()), sum(d.values()))

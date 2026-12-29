@@ -4790,8 +4790,15 @@ def _ri_sales_sync_panel(token_fn):
                     if not rows:
                         st.warning("No synced orders yet - click 'Sync new orders' first.")
                     else:
-                        cmap = sales_sync.ensure_composites(tk, token_fn(), rows)
-                        dem = sales_sync.build_demand(rows, cmap, int(days), cap=cap)
+                        _bar2 = st.progress(0.0, "Mapping packs to base items...")
+                        cmap = sales_sync.ensure_composites(tk, token_fn(), rows,
+                                                            progress=lambda f, t: _bar2.progress(min(f, 1.0), t))
+                        _bar2.empty()
+                        _left = int(ss.get("ri_comp_unmapped", 0))
+                        if _left:
+                            st.warning(f"{_left} packs still need mapping - click 'Use synced data' again.")
+                        dem = sales_sync.build_demand(rows, cmap, int(days), cap=cap,
+                                                      comp_ids=ss.get("ri_comp_ids") or set())
                         ss["ri_sync_sales"] = {k: v["units"] for k, v in dem.items()}
                         ss["ri_sync_days_used"] = int(days)  # not a widget key (widget keys can't be assigned after creation)
                         ss["ri_demand_meta"] = dem
@@ -5004,8 +5011,12 @@ def tab_restock_intelligence(auth_ok: bool, dry_run: bool):
     vendor_lead_times = {n: v["lead_time"] for n, v in vendors_cache.items()}
 
     _comp_ids = {str(x) for x in (st.session_state.get("ri_comp_ids") or set())}
+    _hide_names = st.checkbox("Also hide items whose name ends in 'pack N' / 'pair N' (packs)", value=True,
+                              key="ri_hide_pack_names")
+    _pack_re = re.compile(r"\b(pack|pair)\s*(of\s*)?\d+\s*$", re.I)
     _items_base = [i for i in ri_cache["items"]
-                   if not i.get("is_combo_product") and str(i.get("item_id", "")) not in _comp_ids]
+                   if not i.get("is_combo_product") and str(i.get("item_id", "")) not in _comp_ids
+                   and not (_hide_names and _pack_re.search(str(i.get("name", "")).strip()))]
     df = _ri_compute(
         _items_base, lead_time, safety_days,
         csv_sales=csv_sales, csv_days=csv_days, min_buffer=min_buffer,
